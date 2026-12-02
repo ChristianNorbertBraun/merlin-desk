@@ -1,10 +1,15 @@
 # Plan: MCP endpoint with the task tools (issue #3)
 
+Revised after the plan review: exact service unit (jared's, run from `~/current`), `warten_auf` in
+`aufgabe_aendern`, refusal of any request with an `Origin` header, and `Connection: close` on early error replies.
+
 ## Starting point (what exists)
 
 - `merlin_desk/store.py` (#2) has everything the tools need except per-list counts: `add` → `AddResult`
   (`task`, `created`, `duplicate_of`, `area_reason`, `rule`), `move` (raises `DuplicateError` on a reopen that
-  duplicates an open task, `force` overrides), `change` → `ChangeResult` (`duplicate_of` on a title clash, `force`),
+  duplicates an open task, `force` overrides), `change(task_id, title=, note=, area=, person=, source=, force=)` →
+  `ChangeResult` (task, changed fields `title`/`note`/`area`/`person`, `duplicate_of` on a title clash; a `person`
+  for a task outside `warten` raises `StoreError("Eine Person geht nur bei Aufgaben in „Warten auf“.")`),
   `list` → `Page` (`items`, `total`, `page`, `pages`, `limit` ≤ `MAX_LIMIT` 50), `find` (≤ 10, best first), `rules`,
   `add_rule`, `remove_rule`, `LIST_NAMES`, `OPEN_LISTS`, `LISTS`, `SOURCES` (contains `"chat"`), `StoreError` with
   German texts. One `Store` is safe to share between threads (RLock + `BEGIN IMMEDIATE`, `check_same_thread=False`).
@@ -12,10 +17,13 @@
   There is no `[server]` section yet.
 - `merlin_desk/updater.py`: `plan`, `spawn`, `last_result`, `mark_running`, `UpdateRefused`.
 - `merlin_desk/__main__.py`: CLI with `config-check`, `version`, `update` and the task commands; no `serve`.
+- `selfupdate.toml` names `service = "merlin-desk.service"`. The updater installs releases into
+  `~/releases/<version>` and points `~/current` at the active one; the unit runs the code from there via
+  `PYTHONPATH`.
 - No HTTP code and no `examples/merlin-desk.service` yet. `__version__` is `0.1.1`.
-- The jared repository is not available in this checkout; the plan follows the pattern the issue describes
-  (JSON-RPC over `http.server`, token check, limits, `MAX_TEXT`, a `FakeConnection` in the tests) without importing
-  from it.
+- The jared repository is not available in this checkout; the plan follows the pattern the issue and the review
+  describe (JSON-RPC over `http.server`, token check, Host and Origin checks, limits, `MAX_TEXT`, a
+  `FakeConnection` in the tests) without importing from it.
 
 ## Files to change
 
@@ -26,7 +34,7 @@
 | `merlin_desk/config.py` | add `ServerConfig` and `load_server` (`[server] port`, default 8773); docstring |
 | `merlin_desk/__main__.py` | add `serve`; `config-check` reports the clients and the port; docstring |
 | `merlin_desk/version.py` | `__version__ = "0.2.0"` |
-| `examples/merlin-desk.service` | new: systemd user unit |
+| `examples/merlin-desk.service` | new: systemd user unit, exactly as given in section 6 |
 | `examples/config.toml` | commented `[server]` section |
 | `README.md` | `serve`, token files, `[server] port`, the tool list, the service unit |
 | `tests/test_bridge.py` | new: endpoint and tool tests with a fake connection |
@@ -80,12 +88,25 @@ Structure, so that everything except the socket loop is testable in one thread w
 - `make_handler(bridge)` returns a `BaseHTTPRequestHandler` subclass:
   - `timeout = 10` (slow clients do not hold a thread forever), `protocol_version = "HTTP/1.1"`,
     `log_message` overridden to write nothing (the default logs the request line and client address).
-  - `do_POST`: order of checks: Host header not in `LOOPBACK_HOSTS` (port stripped) → 403; path ≠ `/mcp` → 404;
-    token → 401 with `WWW-Authenticate: Bearer`; missing/invalid `Content-Length` → 411/400; more than `MAX_BODY`
-    → 413 without reading the body; then `bridge.handle`. Response `application/json; charset=utf-8`, or 202 with
-    no body. `do_GET`/`do_DELETE` → 405 (no SSE stream). Error bodies are short German JSON-RPC errors.
+  - `do_POST`, order of checks:
+    1. Host header not in `LOOPBACK_HOSTS` (port stripped) → 403.
+    2. Any `Origin` header present (whatever its value) → 403 "Anfragen aus dem Browser sind nicht erlaubt." A
+       local MCP client never sends one, a browser page always does; with the Host check this blocks browser
+       pages and DNS rebinding.
+    3. Path ≠ `/mcp` → 404.
+    4. Token → 401 with `WWW-Authenticate: Bearer`.
+    5. Missing `Content-Length` → 411, non-numeric or negative → 400, more than `MAX_BODY` → 413 without reading
+       the body.
+    6. Read exactly `Content-Length` bytes, then `bridge.handle`. Response `application/json; charset=utf-8`, or
+       202 with no body.
+  - Early error replies: one helper `_refuse(status, message, extra_headers=())` used for every reply sent before
+    the body was read (401, 403, 404, 405, 411, 413, 400 for a bad `Content-Length`). It sets
+    `self.close_connection = True` and sends `Connection: close` and `Content-Length`, so an unread body left in
+    the stream is never parsed as the next request on the kept-alive HTTP/1.1 connection. Replies after the body
+    was read in full (JSON-RPC answers, 202, `-32700`) keep the connection.
+  - `do_GET`/`do_DELETE` → 405 via `_refuse` (no SSE stream). Error bodies are short German JSON-RPC errors.
   - One log line per request to `bridge.out`: `mcp client=<name|-> method=<m> tool=<name> status=<code>
-    in=<bytes> out=<chars>` — never arguments, results, the token or the Host value.
+    in=<bytes> out=<chars>` — never arguments, results, the token, the Host or the Origin value.
 - `serve(bridge, port)`: `ThreadingHTTPServer(("127.0.0.1", port), make_handler(bridge))`, `daemon_threads = True`,
   `serve_forever()`. This is the only socket code and is not run by tests.
 
@@ -115,8 +136,13 @@ name the argument, never echo its value.
 - `aufgabe_verschieben` (`id`, `liste` ∈ `LISTS`, `warten_auf`, optional `trotzdem`): `store.move`. Answer
   `#12 Brille abholen → Erledigt`. `DuplicateError` is returned as its German text plus the `trotzdem` hint. The
   description explains: tick off = `erledigt`, drop = `verworfen` (nothing is deleted).
-- `aufgabe_aendern` (`id`, at least one of `titel`, `notiz` (`""` removes it), `bereich`; optional `trotzdem`):
-  `store.change`. Answer `geändert: #12 Brille holen (Titel, Bereich)`; a duplicate title answers
+- `aufgabe_aendern` (`id`, at least one of `titel`, `notiz` (`""` removes it), `bereich`, `warten_auf`; optional
+  `trotzdem`): `store.change(..., person=warten_auf, source="chat")`. The description says `warten_auf` is only for
+  tasks in Warten auf (for example "ich warte jetzt aufs Finanzamt statt auf den Steuerberater"). Answer
+  `geändert: #12 Brille holen (Titel, Bereich)`, the parenthesis naming the changed fields from
+  `ChangeResult` in German (`Titel`, `Notiz`, `Bereich`, `Warten auf`), so a changed person answers
+  `geändert: #12 Unterlagen Steuer (Warten auf)`. A task outside `warten` with `warten_auf` gets the store's German
+  refusal as an `isError` result (the bridge does not check the list itself). A duplicate title answers
   `nicht geändert, schon da: #3 … (Eingang)`. (`trotzdem` on move/change is a small addition for symmetry with
   `aufgaben_anlegen`; the store already supports `force`.)
 - `aufgaben_finden` (`text`): `store.find`; lines `#12 Brille abholen (Eingang, privat)` or `Nichts gefunden.`
@@ -147,17 +173,40 @@ description.
 
 ### 6. Service unit (`examples/merlin-desk.service`)
 
-User unit like jared's: `Description`, `After=network.target`; `[Service]` `Type=simple`, `ExecStart=/usr/bin/python3
--m merlin_desk serve` from the release directory the updater maintains (`WorkingDirectory` as documented by
-agent-tool-selfupdate), `Restart=on-failure`, `RestartSec=5`, `MemoryMax=256M`, `NoNewPrivileges=yes`,
-`PrivateTmp=yes`, `Environment=PYTHONUNBUFFERED=1` (log lines reach the journal at once); `[Install]
-WantedBy=default.target`. The file name matches `service` in `selfupdate.toml`.
+Exactly jared's unit (which runs on the same machine) with the description changed; the updater's layout
+(`~/releases/<version>`, `~/current`) requires the `PYTHONPATH` and `WorkingDirectory` lines:
+
+```ini
+[Unit]
+Description=merlin-desk (the desk of a personal-assistant chat agent)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=%h/current
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=%h
+ExecStart=/usr/bin/python3 -m merlin_desk serve
+Restart=on-failure
+RestartSec=10
+MemoryMax=256M
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
+```
+
+The file name matches `service` in `selfupdate.toml`. Nothing is added or changed beyond this text (the earlier
+draft's `PrivateTmp`, `After=network.target` and `RestartSec=5` are dropped).
 
 ### 7. Version and docs
 
 `__version__ = "0.2.0"` (new feature). README: `serve`, how to create a `token-<client>` file (mode 600, ≥ 32
-characters), `[server] port`, the tool names, installing the unit; `examples/config.toml` gains a commented
-`[server]` block.
+characters), `[server] port`, the tool names, installing the unit into `~/.config/systemd/user/`;
+`examples/config.toml` gains a commented `[server]` block.
 
 ## Verification
 
@@ -169,16 +218,23 @@ collecting buffer for `wb`; the handler class is instantiated with it, a loopbac
 and a real `Store` in a temp dir:
 
 - HTTP: no token and wrong token → 401; Host `evil.example` (and `127.0.0.1.evil.example`) → 403 even with a valid
-  token; `localhost:8773` accepted; other path → 404; GET → 405; body over 100 kB → 413; batch of 11 → error,
-  batch of 10 → 10 answers; bad JSON → `-32700`; notification only → 202 with empty body.
+  token; `localhost:8773` accepted; valid token and Host plus `Origin: https://example.com` → 403 and no tool runs
+  (the store is unchanged); other path → 404; GET → 405; body over 100 kB → 413; batch of 11 → error, batch of 10
+  → 10 answers; bad JSON → `-32700`; notification only → 202 with empty body.
+- Connection handling: the 413 reply carries `Connection: close` and the handler's `close_connection` is True; the
+  same for a 401 and the Origin 403; a normal 200 answer does not send `Connection: close`.
 - `initialize` echoes each of the three versions and answers the newest for an unknown one; `tools/list` names
   exactly the expected 10 tools, each with a German description and `additionalProperties: false`; the
-  descriptions contain the four agent rules.
+  descriptions contain the four agent rules; `aufgabe_aendern`'s schema has `warten_auf`.
 - Each tool: exact answer lines (created with `gesagt`/`geschaetzt`/`Standard`/`Regel: …`; `schon da: …`;
   `trotzdem`; 21 items refused and nothing written; `liste: erledigt` refused for adding; one bad item among good
   ones; move to `warten` without `warten_auf`; tick off; drop; reopen duplicate; change with duplicate title;
   find; the three rule tools; list with counts, paging and `Seite x von y`), and each answer with task text
   contains `DATA_NOTICE` exactly once.
+- `aufgabe_aendern` with `warten_auf`: a task in `warten` waiting on "Steuerberater" changed to "Finanzamt" answers
+  `geändert: #<id> <Titel> (Warten auf)` and `store.get(id).waiting_for == "Finanzamt"`; the same call for a task
+  in `eingang` gives an `isError` result with the store's text „Eine Person geht nur bei Aufgaben in „Warten
+  auf“.“ and the task is unchanged.
 - Size: 50 tasks with 200-character titles and 2000-character notes → every page of `aufgaben_liste` below 48,000
   characters; `_cap` cuts an oversized text and appends the hint.
 - Errors: an unexpected exception inside a tool (store patched to raise `RuntimeError("/home/x/secret")`) gives
@@ -197,15 +253,17 @@ and a real `Store` in a temp dir:
 Other tests: `Store.counts` (`test_store.py`); `load_server` defaults, valid port, bad values (string, bool, 80,
 70000) (`test_updater.py` next to the other config tests); `config-check` output with clients and port and with no
 token file; `serve` with `bridge.serve` patched: `mark_running` wrote `running-version`, the port from the config
-reached `serve`, missing tokens exit 1; the unit file has `MemoryMax=256M`, `NoNewPrivileges=yes`,
-`ExecStart` ending in `-m merlin_desk serve`, and its name equals `service` in `selfupdate.toml`; `version` prints
-`0.2.0`.
+reached `serve`, missing tokens exit 1; the unit file contains the lines `Environment=PYTHONPATH=%h/current`,
+`WorkingDirectory=%h`, `ExecStart=/usr/bin/python3 -m merlin_desk serve`, `MemoryMax=256M`, `NoNewPrivileges=yes`
+and `WantedBy=default.target`, and its name equals `service` in `selfupdate.toml`; `version` prints `0.2.0`.
 
 ## Out of scope
 
 - The dashboard and the digests (own issues); the dashboard port is not touched.
 - Any tool, method or HTTP verb that deletes a task; dropping stays a move to `verworfen`.
 - A second token type, acting for another user, a client argument; reloading tokens without a restart.
+- An allow-list of origins: every request with an `Origin` header is refused.
 - SSE / streaming responses, `resources` or `prompts`.
-- Changes to the task model (no due dates, projects, …) or to the store's schema (no migration needed).
+- Changes to the task model (no due dates, projects, …) or to the store's schema (no migration needed;
+  `Store.change` already takes `person`).
 - Changing the CLI's task output wording.
