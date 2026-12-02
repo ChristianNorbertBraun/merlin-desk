@@ -1,0 +1,5 @@
+# ~/.config/merlin-desk/config.toml of the service user (see merlin_desk/config.py)
+
+[update]
+repo = "your-name/merlin-desk"       # where the releases are
+publisher = "your-github-login"      # only releases published by this login are installed

@@ -1,0 +1,106 @@
+"""Paths and the config file of the service user.
+
+Everything lives in the XDG directories of that user: config and credentials in
+$XDG_CONFIG_HOME/merlin-desk (default ~/.config/merlin-desk), state (the task store) in
+$XDG_STATE_HOME/merlin-desk (default ~/.local/state/merlin-desk). Set the two variables in the service unit to
+move them.
+
+config.toml:
+
+    [update]
+    repo = "your-name/merlin-desk"   # where the releases are
+    publisher = "your-github-login"  # only releases published by this login are installed
+
+Credentials, one file each (mode 600): token-<client> (the bearer token of a chat client).
+"""
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+NAME = "merlin-desk"
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class UpdateConfig:
+    repo: str
+    publisher: str
+
+
+@dataclass(frozen=True)
+class Paths:
+    conf: Path
+    state: Path
+
+    @classmethod
+    def default(cls, env=os.environ, home: Path | None = None) -> "Paths":
+        home = home or Path.home()
+
+        def base(var: str, fallback: str) -> Path:
+            value = env.get(var, "")
+            return Path(value) if value.startswith("/") else home / fallback  # XDG: relative values are ignored
+
+        return cls(base("XDG_CONFIG_HOME", ".config") / NAME, base("XDG_STATE_HOME", ".local/state") / NAME)
+
+    @property
+    def config(self) -> Path:
+        return self.conf / "config.toml"
+
+    def tokens(self) -> dict[str, str]:
+        """Every chat client with a token file: {client name: token}."""
+        found = {p.name[len("token-"):]: load_token(p) for p in sorted(self.conf.glob("token-*")) if p.is_file()}
+        if not found:
+            raise ConfigError(f"no token file (token-<client>) in {self.conf.name}")
+        for name in found:
+            if not NAME_RE.fullmatch(name):
+                raise ConfigError(f"token-{name}: a client name is lowercase letters, digits and dashes")
+        return found
+
+
+def _load(path: Path) -> dict:
+    try:
+        return tomllib.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise ConfigError(f"cannot read {path.name}: {type(e).__name__}") from None
+
+
+def _table(data: dict, key: str) -> dict | None:
+    section = data.get(key)
+    if section is None:
+        return None
+    if not isinstance(section, dict):
+        raise ConfigError(f"[{key}] must be a table")
+    return section
+
+
+def load_update(path: Path) -> UpdateConfig | None:
+    """The [update] section, or None when updates are not configured."""
+    section = _table(_load(path), "update")
+    if section is None:
+        return None
+    repo, publisher = section.get("repo"), section.get("publisher")
+    if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", repo):
+        raise ConfigError("[update] repo must look like owner/name")
+    if not isinstance(publisher, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", publisher):
+        raise ConfigError("[update] publisher must be a GitHub login")
+    return UpdateConfig(repo, publisher)
+
+
+def load_token(path: Path) -> str:
+    try:
+        token = path.read_text().strip()
+    except OSError:
+        raise ConfigError(f"cannot read {path.name}") from None
+    if len(token) < 32 or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        raise ConfigError(f"{path.name} is not a token (too short or odd characters)")
+    return token
