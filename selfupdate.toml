@@ -1,0 +1,8 @@
+# How agent-tool-selfupdate installs this project (see https://github.com/ChristianNorbertBraun/agent-tool-selfupdate).
+package = "merlin_desk"
+service = "merlin-desk.service"
+state = ".local/state/merlin-desk"
+
+[library]
+repo = "ChristianNorbertBraun/agent-tool-selfupdate"
+version = "~=1.0"
