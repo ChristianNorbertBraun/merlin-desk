@@ -9,7 +9,8 @@ Tasks (German output, for the owner; source "cli"):
   add "<title>" [--area A] [--list L] [--note N] [--person P] [--force]
                                                    capture a task (a likely duplicate of an open one is refused)
   list [--list L] [--area A] [--page N] [--oldest] the open lists, or one list
-  move <id> <list> [--person P]                    move a task (warten needs --person)
+  move <id> <list> [--person P] [--force]          move a task (warten needs --person; a closed task that is
+                                                   likely the same as an open one is refused)
   done <id>                                        tick a task off
   edit <id> [--title T] [--note N] [--area A] [--person P] [--force]
   show <id>                                        a task and its history
@@ -24,7 +25,7 @@ import sys
 from datetime import datetime, timezone
 
 from . import config, updater
-from .store import LIST_NAMES, OPEN_LISTS, LISTS, Event, Store, StoreError, Task
+from .store import LIST_NAMES, OPEN_LISTS, LISTS, DuplicateError, Event, Store, StoreError, Task
 from .version import __version__
 
 
@@ -94,8 +95,12 @@ def cmd_list(a: argparse.Namespace) -> int:
 
 
 def cmd_move(a: argparse.Namespace) -> int:
-    with open_store() as s:
-        t = s.move(a.id, a.to, person=a.person, source="cli")
+    try:
+        with open_store() as s:
+            t = s.move(a.id, a.to, person=a.person, source="cli", force=a.force)
+    except DuplicateError as e:
+        print(f"{e} – mit --force trotzdem verschieben", file=sys.stderr)
+        return 1
     print(f"#{t.id} steht jetzt in {LIST_NAMES[t.list]}")
     return 0
 
@@ -239,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     mv.add_argument("id", type=int)
     mv.add_argument("to", choices=LISTS)
     mv.add_argument("--person")
+    mv.add_argument("--force", action="store_true", help="auch verschieben, wenn eine ähnliche Aufgabe offen ist")
     mv.set_defaults(fn=cmd_move)
     done = sub.add_parser("done", help="Aufgabe erledigen")
     done.add_argument("id", type=int)
