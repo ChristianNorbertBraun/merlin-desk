@@ -37,6 +37,7 @@ LIST_NAMES = {
 }
 SOURCES = ("chat", "dashboard", "cli")
 AREA_REASONS = ("gesagt", "regel", "geschaetzt", "standard")
+AREA_REASON_NAMES = {"gesagt": "gesagt", "geschaetzt": "geschätzt", "standard": "Standard", "regel": "Regel"}
 ORDERS = ("newest", "oldest")
 MAX_TITLE, MAX_NOTE, MAX_PERSON, MAX_PHRASE, MIN_PHRASE = 200, 2000, 100, 100, 3
 MAX_LIMIT, FIND_LIMIT = 50, 10
@@ -527,6 +528,14 @@ class Store:
             rows = c.execute(f"SELECT * FROM tasks WHERE {where} ORDER BY {order_by} LIMIT ? OFFSET ?",
                              params + (limit, (page - 1) * limit))
             return Page(tuple(_task(r) for r in rows), total, page, limit)
+
+    def counts(self, area: str | None = None) -> dict[str, int]:
+        """The number of tasks in each of the six lists (0 for an empty one), optionally of one area."""
+        where, params = ("WHERE area = ?", (area,)) if area is not None else ("", ())
+        with self._read("counts") as c:
+            rows = c.execute(f"SELECT list, COUNT(*) FROM tasks {where} GROUP BY list", params).fetchall()
+        found = {r[0]: r[1] for r in rows}
+        return {name: found.get(name, 0) for name in LISTS}
 
     def find(self, text: str, limit: int = FIND_LIMIT) -> list[Task]:
         """Open tasks like the text, best first."""

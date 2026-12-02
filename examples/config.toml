@@ -4,6 +4,9 @@
 repo = "your-name/merlin-desk"       # where the releases are
 publisher = "your-github-login"      # only releases published by this login are installed
 
+# [server]
+# port = 8773                        # the MCP endpoint, always on 127.0.0.1
+
 # [areas]
 # names = ["privat", "beruflich"]    # every task has exactly one area (these are the defaults)
 # default = "privat"                 # used when neither the owner, a rule nor the agent decides

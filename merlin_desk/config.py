@@ -11,6 +11,9 @@ config.toml:
     repo = "your-name/merlin-desk"   # where the releases are
     publisher = "your-github-login"  # only releases published by this login are installed
 
+    [server]
+    port = 8773                      # the MCP endpoint listens on 127.0.0.1 at this port (default 8773)
+
     [areas]
     names = ["privat", "beruflich"]  # every task has exactly one of these (these are the defaults)
     default = "privat"               # the area of a task when nothing else decides (default: the first name)
@@ -58,10 +61,11 @@ class Paths:
     def config(self) -> Path:
         return self.conf / "config.toml"
 
-    def tokens(self) -> dict[str, str]:
-        """Every chat client with a token file: {client name: token}."""
+    def tokens(self, required: bool = True) -> dict[str, str]:
+        """Every chat client with a token file: {client name: token}. Without any file that is an error, unless
+        `required` is False (then the answer is empty)."""
         found = {p.name[len("token-"):]: load_token(p) for p in sorted(self.conf.glob("token-*")) if p.is_file()}
-        if not found:
+        if not found and required:
             raise ConfigError(f"no token file (token-<client>) in {self.conf.name}")
         for name in found:
             if not NAME_RE.fullmatch(name):
@@ -98,6 +102,22 @@ def load_update(path: Path) -> UpdateConfig | None:
     if not isinstance(publisher, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", publisher):
         raise ConfigError("[update] publisher must be a GitHub login")
     return UpdateConfig(repo, publisher)
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    port: int = 8773
+
+
+def load_server(path: Path) -> ServerConfig:
+    """The [server] section; the defaults without it. The address is always 127.0.0.1."""
+    section = _table(_load(path), "server")
+    if section is None:
+        return ServerConfig()
+    port = section.get("port", ServerConfig.port)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
+        raise ConfigError("[server] port must be a number from 1024 to 65535")
+    return ServerConfig(port)
 
 
 @dataclass(frozen=True)

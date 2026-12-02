@@ -458,6 +458,24 @@ class FindAndListTests(StoreTestCase):
             with self.subTest(kw=kw), self.assertRaises(StoreError):
                 self.s.list(**kw)
 
+    def test_counts_per_list(self):
+        empty = dict.fromkeys(store_module.LISTS, 0)
+        self.assertEqual(self.s.counts(), empty)
+        a = self.add("Brille abholen")
+        b = self.add("Paket abholen", area="beruflich", area_reason="gesagt")
+        self.add("Mama anrufen", list="naechste")
+        self.add("Unterlagen", list="warten", person="Steuerberater", area="beruflich", area_reason="gesagt")
+        self.s.done(a.id, source="cli")
+        self.s.move(b.id, "verworfen", source="cli")
+        self.assertEqual(self.s.counts(), {**empty, "naechste": 1, "warten": 1, "erledigt": 1, "verworfen": 1})
+        self.assertEqual(self.s.counts("beruflich"), {**empty, "warten": 1, "verworfen": 1})
+        self.assertEqual(self.s.counts("verein"), empty)
+        self.assertEqual(list(self.s.counts()), list(store_module.LISTS))
+
+    def test_area_reason_names(self):
+        self.assertEqual(set(store_module.AREA_REASON_NAMES), set(store_module.AREA_REASONS))
+        self.assertEqual(store_module.AREA_REASON_NAMES["geschaetzt"], "geschätzt")
+
     def test_done_list_is_ordered_by_closed(self):
         a, b = self.add("Alpha"), self.add("Beta")
         self.clock.tick(minutes=1)
