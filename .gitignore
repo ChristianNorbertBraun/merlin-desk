@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+# secrets and local state must never be committed
+token
+token-*
+*.db
+*.db-*
+*.sqlite3
+.env
+.env.*
+.DS_Store
+# installed next to the package by agent-tool-selfupdate, fetched for development (see README)
+agent_tool_selfupdate/
