@@ -16,6 +16,7 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +50,15 @@ Clock = Callable[[], datetime]
 
 class StoreError(Exception):
     """A refusal or failure with a German message that is safe to show to the owner or the agent."""
+
+
+class DuplicateError(StoreError):
+    """A refused move of a closed task back into an open list, because an open task is likely the same."""
+
+    def __init__(self, task_id: int, duplicate_of: "Task"):
+        super().__init__(f"#{task_id} nicht verschoben, schon offen: #{duplicate_of.id} {duplicate_of.title} "
+                         f"({LIST_NAMES[duplicate_of.list]})")
+        self.duplicate_of = duplicate_of
 
 
 @dataclass(frozen=True)
@@ -169,6 +179,21 @@ def _translate(op: str, e: sqlite3.Error) -> StoreError:
     return StoreError(BROKEN)
 
 
+def _wal(conn: sqlite3.Connection, busy_timeout_ms: int) -> None:
+    """Switch to WAL. A new file needs an exclusive lock for that, and SQLite does not wait for it (the busy handler
+    is not called), so a store that creates the file at the same time as another one tries again for up to the busy
+    timeout. A file already in WAL needs no lock here."""
+    for _ in range(max(0, int(busy_timeout_ms) // 10)):
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e).lower() and "busy" not in str(e).lower():
+                raise
+        time.sleep(0.01)
+    conn.execute("PRAGMA journal_mode = WAL")  # the last try; its error is the answer
+
+
 def _one_line(text: str) -> str:
     return " ".join(text.split())
 
@@ -237,7 +262,7 @@ class Store:
                                    timeout=busy_timeout_ms / 1000)
             conn.row_factory = sqlite3.Row
             conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
-            conn.execute("PRAGMA journal_mode = WAL")
+            _wal(conn, busy_timeout_ms)
             conn.execute("PRAGMA foreign_keys = ON")
         except sqlite3.Error as e:
             if conn is not None:
@@ -288,14 +313,21 @@ class Store:
                 raise _translate(op, e) from None
 
     def _migrate(self) -> None:
-        for number, migration in enumerate(MIGRATIONS, 1):
-            with self._write("open") as c:
-                version = c.execute("PRAGMA user_version").fetchone()[0]
-                if version > len(MIGRATIONS):
-                    raise StoreError(NEWER)
-                if version >= number:
-                    continue
-                migration(c)
+        """Bring the schema up to date. An up-to-date database is only read, so opening it never waits for the
+        write lock; a due migration reads the version again inside its write transaction, because another store
+        may have migrated in the meantime."""
+        with self._read("open") as c:
+            version = c.execute("PRAGMA user_version").fetchone()[0]
+        if version > len(MIGRATIONS):
+            raise StoreError(NEWER)
+        if version == len(MIGRATIONS):
+            return
+        with self._write("open") as c:
+            version = c.execute("PRAGMA user_version").fetchone()[0]
+            if version > len(MIGRATIONS):
+                raise StoreError(NEWER)
+            for number in range(version + 1, len(MIGRATIONS) + 1):
+                MIGRATIONS[number - 1](c)
                 c.execute(f"PRAGMA user_version = {number}")
 
     # -- helpers (called inside a transaction) -----------------------------------------------------------------
@@ -386,8 +418,10 @@ class Store:
             return area, "geschaetzt", None
         return self.areas.default, "standard", None
 
-    def move(self, task_id: int, to: str, *, person: str | None = None, source: str) -> Task:
-        """Move a task to another list; `warten` needs the person waited on."""
+    def move(self, task_id: int, to: str, *, person: str | None = None, source: str, force: bool = False) -> Task:
+        """Move a task to another list; `warten` needs the person waited on. A closed task (`erledigt`,
+        `verworfen`) that goes back into an open list while an open task is likely the same is refused with a
+        `DuplicateError` (nothing is written) unless `force`."""
         source = _source(source)
         if to not in LISTS:
             raise StoreError(f"Unbekannte Liste „{to}“.")
@@ -399,6 +433,9 @@ class Store:
             task = self._get(c, task_id)
             if task.list == to:
                 raise StoreError(f"#{task_id} steht schon in {LIST_NAMES[to]}.")
+            if (task.list not in OPEN_LISTS and to in OPEN_LISTS and not force
+                    and (dup := self._duplicate(c, task.title, skip=task_id)) is not None):
+                raise DuplicateError(task_id, dup)
             now = self._now()
             waiting_for, waiting_since = (person, now) if to == "warten" else (None, None)
             closed = now if to == "erledigt" else None

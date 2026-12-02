@@ -51,6 +51,16 @@ class TaskCommandTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.run_cli("add", "Fertig", "--list", "erledigt")
 
+    def test_move_back_checks_duplicates_and_force(self):
+        self.ok("add", "Brille abholen")
+        self.ok("done", "1")
+        self.ok("add", "brille abholen!")
+        self.assertEqual(self.fails("move", "1", "naechste"),
+                         "#1 nicht verschoben, schon offen: #2 brille abholen! (Eingang) "
+                         "– mit --force trotzdem verschieben\n")
+        self.assertIn("Liste: Erledigt", self.ok("show", "1"))
+        self.assertEqual(self.ok("move", "1", "naechste", "--force"), "#1 steht jetzt in Nächste Schritte\n")
+
     def test_list_move_done_and_find(self):
         self.ok("add", "Brille abholen")
         self.ok("add", "Unterlagen", "--list", "warten", "--person", "Steuerberater")

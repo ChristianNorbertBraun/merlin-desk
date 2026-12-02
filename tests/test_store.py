@@ -13,7 +13,7 @@ from pathlib import Path
 
 from merlin_desk import store as store_module
 from merlin_desk.config import AreaConfig
-from merlin_desk.store import MIGRATIONS, Event, Store, StoreError
+from merlin_desk.store import MIGRATIONS, DuplicateError, Event, Store, StoreError
 
 AREAS = AreaConfig(("privat", "beruflich"), "privat")
 START = datetime(2026, 12, 2, 8, 0, tzinfo=timezone.utc)
@@ -80,6 +80,56 @@ class FileTests(StoreTestCase):
         conn.close()
         with self.assertRaisesRegex(StoreError, "neueren Version"):
             Store.open(self.dir, AREAS, self.clock)
+
+    def test_opening_an_up_to_date_database_does_not_need_the_write_lock(self):
+        t = self.add("Brille abholen")
+        holder = sqlite3.connect(self.dir / "desk.db", isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        self.addCleanup(holder.execute, "ROLLBACK")
+        s = self.open(busy_timeout_ms=50)
+        self.assertEqual([x.id for x in s.list().items], [t.id])
+
+    def test_two_stores_open_a_fresh_file_at_the_same_time(self):
+        for round in range(5):
+            with self.subTest(round=round):
+                state = Path(self._dir.name) / f"fresh{round}"
+                barrier = threading.Barrier(2)
+                results = [None, None]
+
+                def work(i):
+                    barrier.wait()
+                    try:
+                        results[i] = Store.open(state, AREAS, self.clock)
+                    except StoreError as e:
+                        results[i] = e
+
+                threads = [threading.Thread(target=work, args=(i,)) for i in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                for r in results:
+                    self.assertIsInstance(r, Store)
+                    self.addCleanup(r.close)
+                conn = sqlite3.connect(state / "desk.db")
+                self.addCleanup(conn.close)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+                self.assertEqual(sorted(r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'")), ["history", "rules", "tasks"])
+                self.assertEqual(results[0].add("Brille abholen", source="cli").task.id, 1)
+                self.assertFalse(results[1].add("Brille abholen", source="cli").created)
+
+    def test_a_newer_database_is_refused_while_another_connection_writes(self):
+        self.s.close()
+        holder = sqlite3.connect(self.dir / "desk.db", isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute(f"PRAGMA user_version = {len(MIGRATIONS) + 1}")
+        holder.execute("BEGIN IMMEDIATE")
+        self.addCleanup(holder.execute, "ROLLBACK")
+        with self.assertRaises(StoreError) as cm:
+            Store.open(self.dir, AREAS, self.clock, busy_timeout_ms=50)
+        self.assertEqual(str(cm.exception), store_module.NEWER)
 
     def test_a_file_that_is_not_a_database_gives_the_generic_message(self):
         self.s.close()
@@ -158,6 +208,44 @@ class TaskTests(StoreTestCase):
             with self.subTest(args=args), self.assertRaisesRegex(StoreError, message):
                 self.s.move(*args, source="cli", **kw)
         self.assertEqual(len(self.s.history(t.id)), 1)
+
+    def test_reopening_a_closed_task_checks_duplicates(self):
+        for closed in ("erledigt", "verworfen"):
+            for to in ("eingang", "naechste", "warten", "irgendwann"):
+                with self.subTest(closed=closed, to=to):
+                    old = self.add(f"Brille abholen {closed} {to}")
+                    self.s.move(old.id, closed, source="cli")
+                    new = self.add(f"brille abholen {closed} {to}!")
+                    before = self.s.history(old.id)
+                    kw = {"person": "Optiker"} if to == "warten" else {}
+                    with self.assertRaises(DuplicateError) as cm:
+                        self.s.move(old.id, to, source="chat", **kw)
+                    self.assertEqual(str(cm.exception), f"#{old.id} nicht verschoben, schon offen: #{new.id} "
+                                                        f"{new.title} (Eingang)")
+                    self.assertEqual(cm.exception.duplicate_of, new)
+                    self.assertIsInstance(cm.exception, StoreError)
+                    self.assertEqual(self.s.get(old.id).list, closed)
+                    self.assertEqual(self.s.history(old.id), before)
+                    moved = self.s.move(old.id, to, source="chat", force=True, **kw)
+                    self.assertEqual(moved.list, to)
+                    self.assertEqual(self.s.history(old.id)[-1].new if to != "warten"
+                                     else self.s.history(old.id)[-2].new, to)
+                    for t in (old, new):  # out of the way of the next round
+                        self.s.move(t.id, "verworfen", source="cli")
+
+    def test_reopening_without_an_open_duplicate_and_other_moves_are_not_checked(self):
+        a = self.add("Brille abholen")
+        b = self.add("Brille abholen", force=True)
+        self.assertEqual(self.s.move(a.id, "naechste", source="cli").list, "naechste")
+        self.assertEqual(self.s.move(a.id, "warten", person="Optiker", source="cli").list, "warten")
+        self.assertEqual(self.s.move(a.id, "irgendwann", source="cli").list, "irgendwann")
+        self.assertEqual(self.s.move(a.id, "erledigt", source="cli").list, "erledigt")
+        self.assertEqual(self.s.move(a.id, "verworfen", source="cli").list, "verworfen")
+        self.assertEqual(self.s.move(b.id, "verworfen", source="cli").list, "verworfen")
+        self.assertEqual(self.s.move(b.id, "erledigt", source="cli").list, "erledigt")
+        self.assertEqual(self.s.move(a.id, "eingang", source="cli").list, "eingang")  # b is closed
+        with self.assertRaises(DuplicateError):
+            self.s.move(b.id, "eingang", source="cli")
 
     def test_dropping_hides_but_keeps_the_task(self):
         t = self.add("Brille abholen")
