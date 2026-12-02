@@ -43,6 +43,20 @@ sends short digests. Read README.md for the whole picture before changing anythi
 - Every change is one transaction. Text from the owner or the agent goes into SQL only as a parameter.
 - Duplicates are found by the store, not by the agent: normalised words (case, umlauts, punctuation) and a similarity
   threshold over the open tasks. A likely duplicate is not created; the answer names the existing task.
+- Every way in uses the store's interface. When a feature needs an operation the store lacks (for example changing a
+  task), add it to the store with its own tests; never work around it in the caller.
+
+## Concurrency
+
+- The store is used at the same time from the handler threads of the MCP endpoint and the dashboard (each request in
+  its own thread) and from a second process, the command line. It must be safe for both: serialise the public methods
+  with a lock (or use one connection per thread; a shared connection needs `check_same_thread=False`), WAL and a
+  `busy_timeout`.
+- Every read-then-write (duplicate check then insert, check a task's list then move it) runs in ONE explicit
+  `BEGIN IMMEDIATE` transaction. Python's `sqlite3` starts its implicit transaction only at the first write, not at a
+  SELECT, so a check outside it races.
+- Shared state needs a test that uses it from two threads at once (for example two adds of the same title create one
+  task). Fake connections run everything in one thread and never show these bugs.
 
 ## The three ways in
 
