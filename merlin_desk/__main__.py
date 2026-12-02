@@ -2,6 +2,7 @@
 
   python3 -m merlin_desk update [--check] [--yes] [--to vX.Y.Z] [--force]
                                                    install the newest release published by you on GitHub
+  python3 -m merlin_desk serve                     the MCP endpoint for the chat agent (127.0.0.1, [server] port)
   python3 -m merlin_desk config-check              can this code read the installed config?
   python3 -m merlin_desk version
 
@@ -24,7 +25,7 @@ import argparse
 import sys
 from datetime import datetime, timezone
 
-from . import config, updater
+from . import bridge, config, updater
 from .store import LIST_NAMES, OPEN_LISTS, LISTS, DuplicateError, Event, Store, StoreError, Task
 from .version import __version__
 
@@ -37,7 +38,34 @@ def cmd_config_check(_: argparse.Namespace) -> int:
     paths = config.Paths.default()
     update = config.load_update(paths.config)
     areas = config.load_areas(paths.config)
-    print(f"config ok (updates {'on' if update else 'off'}, areas: {', '.join(areas.names)})")
+    server = config.load_server(paths.config)
+    clients = ", ".join(paths.tokens(required=False)) or "none"
+    print(f"config ok (updates {'on' if update else 'off'}, areas: {', '.join(areas.names)}, port {server.port}, "
+          f"clients: {clients})")
+    return 0
+
+
+def cmd_serve(_: argparse.Namespace) -> int:
+    """Run the MCP endpoint until the service is stopped."""
+    paths = config.Paths.default()
+    tokens = paths.tokens()
+    server = config.load_server(paths.config)
+    update = config.load_update(paths.config)
+    with open_store() as store:
+        try:
+            httpd = bridge.listen(bridge.Bridge(store, tokens, update, paths.state), server.port)
+        except OSError as e:
+            print(f"cannot listen on {bridge.ADDRESS}:{server.port}: {type(e).__name__}", file=sys.stderr)
+            return 1
+        updater.mark_running(paths.state)
+        print(f"merlin-desk {__version__} listening on {bridge.ADDRESS}:{server.port} "
+              f"(clients: {', '.join(tokens)})", flush=True)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            httpd.server_close()
     return 0
 
 
@@ -218,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="merlin_desk", description="The desk of a personal-assistant chat agent.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("config-check").set_defaults(fn=cmd_config_check)
+    sub.add_parser("serve").set_defaults(fn=cmd_serve)
     sub.add_parser("version").set_defaults(fn=lambda _: print(__version__) or 0)
     up = sub.add_parser("update")
     up.add_argument("--check", action="store_true", help="only say what would be installed")

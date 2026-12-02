@@ -39,6 +39,37 @@ Due dates, a "today" list and projects are left out on purpose. In GTD a date be
 - **Digests**: the Next Actions in the morning, the open ones and "what's on your mind?" in the evening, and a weekly
   review on Sunday. Plain text from the store, no model involved.
 
+## The MCP endpoint
+
+`python3 -m merlin_desk serve` runs the endpoint for the chat agent on `127.0.0.1` (port from `[server] port`,
+default 8773), path `/mcp`, JSON-RPC over HTTP (`initialize`, `tools/list`, `tools/call`; protocol versions
+2025-06-18, 2025-03-26 and 2024-11-05). Each client has its own bearer token in `~/.config/merlin-desk/token-<client>`
+(at least 32 characters of letters, digits, `-` and `_`, mode 600):
+
+```sh
+umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/.config/merlin-desk/token-merlin
+```
+
+Requests need a loopback `Host`, no `Origin` header (browsers are refused), at most 100 kB and at most 10 per batch.
+The log (stdout, the journal) has one line per request with the client, the tool and the sizes, never task text.
+
+Tools (German, the agent reports back the lines they return):
+
+| Tool | What it does |
+|---|---|
+| `aufgaben_liste` | the tasks of one list or all open lists, with counts per list, 20 per page (`seite`) |
+| `aufgaben_anlegen` | 1 to 20 tasks, one answer line each; a likely duplicate is not created (`schon da: …`) |
+| `aufgabe_verschieben` | move a task; `erledigt` ticks it off, `verworfen` drops it, `warten` needs `warten_auf` |
+| `aufgabe_aendern` | change title, note, area or the person waited on |
+| `aufgaben_finden` | the best open matches for a description ("die Brille ist abgeholt") |
+| `bereich_regel_anlegen`, `bereich_regeln`, `bereich_regel_entfernen` | the area rules |
+| `desk_update_check`, `desk_update_apply` | installed and newest version, start an update (needs `[update]`) |
+
+The service runs as a systemd user unit of the service user: copy `examples/merlin-desk.service` to
+`~/.config/systemd/user/`, then `systemctl --user daemon-reload && systemctl --user enable --now merlin-desk`
+(and `loginctl enable-linger <user>` once, so it runs without a login). `python3 -m merlin_desk config-check` shows
+the port and the clients it found.
+
 ## Command line
 
 As the service user (German output, for the owner):

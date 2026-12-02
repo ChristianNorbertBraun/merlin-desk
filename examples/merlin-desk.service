@@ -1,0 +1,20 @@
+[Unit]
+Description=merlin-desk (the desk of a personal-assistant chat agent)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=%h/current
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=%h
+ExecStart=/usr/bin/python3 -m merlin_desk serve
+Restart=on-failure
+RestartSec=10
+MemoryMax=256M
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
