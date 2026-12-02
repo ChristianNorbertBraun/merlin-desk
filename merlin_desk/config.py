@@ -11,6 +11,10 @@ config.toml:
     repo = "your-name/merlin-desk"   # where the releases are
     publisher = "your-github-login"  # only releases published by this login are installed
 
+    [areas]
+    names = ["privat", "beruflich"]  # every task has exactly one of these (these are the defaults)
+    default = "privat"               # the area of a task when nothing else decides (default: the first name)
+
 Credentials, one file each (mode 600): token-<client> (the bearer token of a chat client).
 """
 from __future__ import annotations
@@ -94,6 +98,32 @@ def load_update(path: Path) -> UpdateConfig | None:
     if not isinstance(publisher, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", publisher):
         raise ConfigError("[update] publisher must be a GitHub login")
     return UpdateConfig(repo, publisher)
+
+
+@dataclass(frozen=True)
+class AreaConfig:
+    names: tuple[str, ...] = ("privat", "beruflich")
+    default: str = "privat"
+
+
+AREA_RE = re.compile(r"[a-z][a-z0-9-]{0,29}")
+
+
+def load_areas(path: Path) -> AreaConfig:
+    """The [areas] section; the defaults without it."""
+    section = _table(_load(path), "areas")
+    if section is None:
+        return AreaConfig()
+    names = section.get("names", list(AreaConfig.names))
+    if (not isinstance(names, list) or not names
+            or not all(isinstance(n, str) and AREA_RE.fullmatch(n) for n in names)):
+        raise ConfigError("[areas] names must be a non-empty list of lowercase names (letters, digits, dashes)")
+    if len(set(names)) != len(names):
+        raise ConfigError("[areas] names must not repeat a name")
+    default = section.get("default", names[0])
+    if not isinstance(default, str) or default not in names:
+        raise ConfigError("[areas] default must be one of the names")
+    return AreaConfig(tuple(names), default)
 
 
 def load_token(path: Path) -> str:

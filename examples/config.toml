@@ -3,3 +3,7 @@
 [update]
 repo = "your-name/merlin-desk"       # where the releases are
 publisher = "your-github-login"      # only releases published by this login are installed
+
+# [areas]
+# names = ["privat", "beruflich"]    # every task has exactly one area (these are the defaults)
+# default = "privat"                 # used when neither the owner, a rule nor the agent decides

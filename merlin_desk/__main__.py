@@ -4,20 +4,182 @@
                                                    install the newest release published by you on GitHub
   python3 -m merlin_desk config-check              can this code read the installed config?
   python3 -m merlin_desk version
+
+Tasks (German output, for the owner; source "cli"):
+  add "<title>" [--area A] [--list L] [--note N] [--person P] [--force]
+                                                   capture a task (a likely duplicate of an open one is refused)
+  list [--list L] [--area A] [--page N] [--oldest] the open lists, or one list
+  move <id> <list> [--person P]                    move a task (warten needs --person)
+  done <id>                                        tick a task off
+  edit <id> [--title T] [--note N] [--area A] [--person P] [--force]
+  show <id>                                        a task and its history
+  find <text>                                      open tasks like the text, best first
+  rules | rule-add <phrase> <area> | rule-remove <id>
+                                                   the rules that choose a task's area
 """
 from __future__ import annotations
 
 import argparse
 import sys
+from datetime import datetime, timezone
 
 from . import config, updater
+from .store import LIST_NAMES, OPEN_LISTS, LISTS, Event, Store, StoreError, Task
 from .version import __version__
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def cmd_config_check(_: argparse.Namespace) -> int:
     paths = config.Paths.default()
     update = config.load_update(paths.config)
-    print(f"config ok (updates {'on' if update else 'off'})")
+    areas = config.load_areas(paths.config)
+    print(f"config ok (updates {'on' if update else 'off'}, areas: {', '.join(areas.names)})")
+    return 0
+
+
+def open_store() -> Store:
+    paths = config.Paths.default()
+    return Store.open(paths.state, config.load_areas(paths.config), lambda: now())
+
+
+def when(stamp: str, date_only: bool = False) -> str:
+    """2026-12-02T10:15:00Z as 2026-12-02 10:15 UTC (or only the date)."""
+    return stamp[:10] if date_only else f"{stamp[:10]} {stamp[11:16]} UTC"
+
+
+def line(t: Task) -> str:
+    text = f"#{t.id}  {t.title}  [{t.area}]"
+    if t.list == "warten" and t.waiting_for:
+        text += f"  wartet auf {t.waiting_for} seit {when(t.waiting_since, True)}"
+    if t.list == "erledigt" and t.closed:
+        text += f"  erledigt am {when(t.closed, True)}"
+    return text
+
+
+def duplicate(t: Task) -> int:
+    print(f"Schon offen: #{t.id} {t.title} ({LIST_NAMES[t.list]}) – mit --force trotzdem anlegen", file=sys.stderr)
+    return 1
+
+
+def cmd_add(a: argparse.Namespace) -> int:
+    with open_store() as s:
+        r = s.add(a.title, note=a.note, list=a.list, area=a.area, area_reason="gesagt" if a.area else None,
+                  person=a.person, source="cli", force=a.force)
+    if not r.created:
+        return duplicate(r.duplicate_of)
+    why = {"gesagt": "", "geschaetzt": ", geschätzt", "standard": ", Standard"}.get(r.area_reason, "")
+    if r.area_reason == "regel":
+        why = f", Regel „{r.rule.phrase}“"
+    print(f"Angelegt #{r.task.id} in {LIST_NAMES[r.task.list]} ({r.task.area}{why})")
+    return 0
+
+
+def cmd_list(a: argparse.Namespace) -> int:
+    with open_store() as s:
+        page = s.list(list=a.list, area=a.area, page=a.page, limit=20, order="oldest" if a.oldest else "newest")
+    if not page.total:
+        print("Keine Aufgaben.")
+        return 0
+    for name in (a.list,) if a.list else OPEN_LISTS:
+        tasks = [t for t in page.items if t.list == name]
+        if tasks:
+            print(f"{LIST_NAMES[name]}:")
+            for t in tasks:
+                print("  " + line(t))
+    print(f"Seite {page.page} von {page.pages} ({page.total} Aufgaben)")
+    return 0
+
+
+def cmd_move(a: argparse.Namespace) -> int:
+    with open_store() as s:
+        t = s.move(a.id, a.to, person=a.person, source="cli")
+    print(f"#{t.id} steht jetzt in {LIST_NAMES[t.list]}")
+    return 0
+
+
+def cmd_done(a: argparse.Namespace) -> int:
+    with open_store() as s:
+        t = s.done(a.id, source="cli")
+    print(f"Erledigt: #{t.id} {t.title}")
+    return 0
+
+
+def describe(e: Event) -> str:
+    if e.field == "list":
+        return f"angelegt in {LIST_NAMES[e.new]}" if e.old is None else f"{LIST_NAMES[e.old]} → {LIST_NAMES[e.new]}"
+    if e.field == "person":
+        return f"wartet auf {e.new}" if e.old is None else f"Warten auf {e.old} → {e.new}"
+    if e.field == "area":
+        return f"Bereich {e.old} → {e.new}"
+    if e.field == "title":
+        return f"Titel „{e.old}“ → „{e.new}“"
+    return "Notiz entfernt" if e.new is None else "Notiz geändert"
+
+
+def cmd_edit(a: argparse.Namespace) -> int:
+    with open_store() as s:
+        r = s.change(a.id, title=a.title, note=a.note, area=a.area, person=a.person, source="cli", force=a.force)
+        if r.duplicate_of is not None:
+            return duplicate(r.duplicate_of)
+        events = s.history(a.id)[-len(r.changed):]
+    print(f"Geändert #{a.id}: " + ", ".join(describe(e) for e in events))
+    return 0
+
+
+def cmd_show(a: argparse.Namespace) -> int:
+    with open_store() as s:
+        t, events = s.get(a.id), s.history(a.id)
+    print(f"#{t.id} {t.title}")
+    print(f"Liste: {LIST_NAMES[t.list]}")
+    print(f"Bereich: {t.area}")
+    if t.waiting_for:
+        print(f"Wartet auf: {t.waiting_for} seit {when(t.waiting_since)}")
+    if t.closed:
+        print(f"Erledigt am: {when(t.closed)}")
+    if t.note:
+        print(f"Notiz: {t.note}")
+    print(f"Angelegt: {when(t.created)} ({t.source})")
+    print("Verlauf:")
+    for e in events:
+        print(f"  {when(e.at)}: {describe(e)} ({e.source})")
+    return 0
+
+
+def cmd_find(a: argparse.Namespace) -> int:
+    with open_store() as s:
+        found = s.find(a.text)
+    if not found:
+        print("Nichts gefunden.")
+    for t in found:
+        print(f"{line(t)}  ({LIST_NAMES[t.list]})")
+    return 0
+
+
+def cmd_rules(_: argparse.Namespace) -> int:
+    with open_store() as s:
+        rules = s.rules()
+    if not rules:
+        print("Keine Regeln.")
+    for r in rules:
+        mark = "" if r.configured else "  (Bereich nicht mehr konfiguriert)"
+        print(f"#{r.id}  „{r.phrase}“ → {r.area}{mark}")
+    return 0
+
+
+def cmd_rule_add(a: argparse.Namespace) -> int:
+    with open_store() as s:
+        r = s.add_rule(a.phrase, a.area)
+    print(f"Regel #{r.id}: „{r.phrase}“ → {r.area}")
+    return 0
+
+
+def cmd_rule_remove(a: argparse.Namespace) -> int:
+    with open_store() as s:
+        r = s.remove_rule(a.id)
+    print(f"Regel #{r.id} entfernt: „{r.phrase}“ → {r.area}")
     return 0
 
 
@@ -58,11 +220,60 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--to", help="install this tag instead of the newest release (only releases with a selfupdate.toml)")
     up.add_argument("--force", action="store_true", help="also install an older version (never the installed one)")
     up.set_defaults(fn=cmd_update)
+
+    add = sub.add_parser("add", help="Aufgabe anlegen")
+    add.add_argument("title")
+    add.add_argument("--area", help="Bereich (so gesagt)")
+    add.add_argument("--list", choices=OPEN_LISTS, default="eingang")
+    add.add_argument("--note")
+    add.add_argument("--person", help="auf wen gewartet wird (bei --list warten)")
+    add.add_argument("--force", action="store_true", help="auch anlegen, wenn eine ähnliche Aufgabe offen ist")
+    add.set_defaults(fn=cmd_add)
+    ls = sub.add_parser("list", help="Aufgaben zeigen")
+    ls.add_argument("--list", choices=LISTS)
+    ls.add_argument("--area")
+    ls.add_argument("--page", type=int, default=1)
+    ls.add_argument("--oldest", action="store_true", help="älteste zuerst")
+    ls.set_defaults(fn=cmd_list)
+    mv = sub.add_parser("move", help="Aufgabe verschieben")
+    mv.add_argument("id", type=int)
+    mv.add_argument("to", choices=LISTS)
+    mv.add_argument("--person")
+    mv.set_defaults(fn=cmd_move)
+    done = sub.add_parser("done", help="Aufgabe erledigen")
+    done.add_argument("id", type=int)
+    done.set_defaults(fn=cmd_done)
+    ed = sub.add_parser("edit", help="Aufgabe ändern")
+    ed.add_argument("id", type=int)
+    ed.add_argument("--title")
+    ed.add_argument("--note", help='"" entfernt die Notiz')
+    ed.add_argument("--area")
+    ed.add_argument("--person")
+    ed.add_argument("--force", action="store_true")
+    ed.set_defaults(fn=cmd_edit)
+    show = sub.add_parser("show", help="Aufgabe mit Verlauf")
+    show.add_argument("id", type=int)
+    show.set_defaults(fn=cmd_show)
+    find = sub.add_parser("find", help="offene Aufgaben suchen")
+    find.add_argument("text")
+    find.set_defaults(fn=cmd_find)
+    sub.add_parser("rules", help="Bereichsregeln zeigen").set_defaults(fn=cmd_rules)
+    ra = sub.add_parser("rule-add", help="Bereichsregel anlegen")
+    ra.add_argument("phrase")
+    ra.add_argument("area")
+    ra.set_defaults(fn=cmd_rule_add)
+    rr = sub.add_parser("rule-remove", help="Bereichsregel entfernen")
+    rr.add_argument("id", type=int)
+    rr.set_defaults(fn=cmd_rule_remove)
+
     args = parser.parse_args(argv)
     try:
         return args.fn(args)
     except config.ConfigError as e:
         print(f"config error: {e}", file=sys.stderr)
+        return 1
+    except StoreError as e:
+        print(e, file=sys.stderr)
         return 1
 
 
