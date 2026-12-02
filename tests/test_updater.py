@@ -122,11 +122,13 @@ class CommandLineTests(unittest.TestCase):
 
     def test_config_check(self):
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(self.run_cli("config-check", home=d)[:2], (0, "config ok (updates off)\n"))
+            self.assertEqual(self.run_cli("config-check", home=d)[:2],
+                             (0, "config ok (updates off, areas: privat, beruflich)\n"))
             conf = Path(d) / "merlin-desk"
             conf.mkdir()
             (conf / "config.toml").write_text('[update]\nrepo = "o/r"\npublisher = "me"\n')
-            self.assertEqual(self.run_cli("config-check", home=d)[:2], (0, "config ok (updates on)\n"))
+            self.assertEqual(self.run_cli("config-check", home=d)[:2],
+                             (0, "config ok (updates on, areas: privat, beruflich)\n"))
             (conf / "config.toml").write_text("[update\n")
             code, _, err = self.run_cli("config-check", home=d)
             self.assertEqual(code, 1)

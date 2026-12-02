@@ -39,6 +39,24 @@ Due dates, a "today" list and projects are left out on purpose. In GTD a date be
 - **Digests**: the Next Actions in the morning, the open ones and "what's on your mind?" in the evening, and a weekly
   review on Sunday. Plain text from the store, no model involved.
 
+## Command line
+
+As the service user (German output, for the owner):
+
+```sh
+python3 -m merlin_desk add "Brille abholen" [--area A] [--list L] [--note N] [--person P] [--force]
+python3 -m merlin_desk list [--list L] [--area A] [--page N] [--oldest]
+python3 -m merlin_desk move <id> <list> [--person P]     # warten needs --person
+python3 -m merlin_desk done <id>
+python3 -m merlin_desk edit <id> [--title T] [--note N] [--area A] [--person P] [--force]
+python3 -m merlin_desk show <id>                         # with the task's history
+python3 -m merlin_desk find "Brille ist abgeholt"
+python3 -m merlin_desk rules | rule-add <phrase> <area> | rule-remove <id>
+```
+
+Lists: `eingang`, `naechste`, `warten`, `irgendwann`, `erledigt`, `verworfen`. Areas come from `[areas]` in
+`config.toml` (see `examples/config.toml`).
+
 ## Tests
 
 ```sh
