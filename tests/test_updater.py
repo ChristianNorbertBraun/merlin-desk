@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from merlin_desk import __main__ as cli, bridge, config, updater
+from merlin_desk import __main__ as cli, bridge, config, dashboard, updater
 from merlin_desk.config import UpdateConfig
 from merlin_desk.version import __version__
 
@@ -124,7 +124,8 @@ class CommandLineTests(unittest.TestCase):
     def test_config_check(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self.run_cli("config-check", home=d)[:2],
-                             (0, "config ok (updates off, areas: privat, beruflich, port 8773, clients: none)\n"))
+                             (0, "config ok (updates off, areas: privat, beruflich, port 8773, clients: none)\n"
+                                 "dashboard port 8774, login off, origin from Host\n"))
             conf = Path(d) / "merlin-desk"
             conf.mkdir()
             (conf / "config.toml").write_text('[update]\nrepo = "o/r"\npublisher = "me"\n[server]\nport = 9000\n')
@@ -132,7 +133,7 @@ class CommandLineTests(unittest.TestCase):
             (conf / "token-phone").write_text("y" * 40)
             self.assertEqual(self.run_cli("config-check", home=d)[:2],
                              (0, "config ok (updates on, areas: privat, beruflich, port 9000, clients: merlin, "
-                                 "phone)\n"))
+                                 "phone)\ndashboard port 8774, login off, origin from Host\n"))
             (conf / "token-bad").write_text("short")
             code, _, err = self.run_cli("config-check", home=d)
             self.assertEqual(code, 1)
@@ -144,14 +145,14 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn("config error: cannot read config.toml", err)
 
     def test_version_of_this_release(self):
-        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(__version__, "0.3.0")
 
     def test_serve_marks_the_running_release_and_listens_on_the_configured_port(self):
         with tempfile.TemporaryDirectory() as d:
             conf = Path(d) / "merlin-desk"
             conf.mkdir()
             (conf / "config.toml").write_text("[server]\nport = 9001\n")
-            with mock.patch.object(bridge, "listen") as listen:
+            with mock.patch.object(bridge, "listen") as listen, mock.patch.object(dashboard, "listen"):
                 code, out, err = self.run_cli("serve", home=d)
             self.assertEqual(code, 1)
             self.assertIn("no token file", err)
@@ -159,7 +160,7 @@ class CommandLineTests(unittest.TestCase):
             self.assertFalse((conf / "running-version").exists())
 
             (conf / "token-merlin").write_text("x" * 40)
-            with mock.patch.object(bridge, "listen") as listen:
+            with mock.patch.object(bridge, "listen") as listen, mock.patch.object(dashboard, "listen"):
                 code, out, err = self.run_cli("serve", home=d)
             self.assertEqual((code, err), (0, ""))
             b, port = listen.call_args.args
@@ -171,10 +172,12 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn("listening on 127.0.0.1:9001 (clients: merlin)", out)
             self.assertNotIn("x" * 40, out)
 
-            with mock.patch.object(bridge, "listen", side_effect=OSError("in use")):
+            with mock.patch.object(bridge, "listen", side_effect=OSError("in use")), \
+                    mock.patch.object(dashboard, "listen") as desk_listen:
                 code, out, err = self.run_cli("serve", home=d)
             self.assertEqual(code, 1)
             self.assertIn("cannot listen on 127.0.0.1:9001: OSError", err)
+            desk_listen.assert_not_called()
 
     def test_the_service_unit(self):
         unit = (Path(__file__).resolve().parents[1] / "examples" / tomllib.loads(MANIFEST)["service"])

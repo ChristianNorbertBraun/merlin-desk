@@ -1,0 +1,635 @@
+"""The dashboard: access, origin, headers, the pages and their forms, notes and undo, manifest, icons, the log and
+threads. Every request goes through the real handler class over a fake connection; no socket is opened."""
+import contextlib
+import io
+import json
+import re
+import struct
+import tempfile
+import threading
+import unittest
+import urllib.parse
+import zlib
+from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from unittest import mock
+
+from merlin_desk import dashboard, store as store_module
+from merlin_desk.config import AreaConfig
+from merlin_desk.dashboard import CSP, Dashboard
+from merlin_desk.store import Store, StoreError
+
+from fakehttp import FakeConnection, Response
+
+NOW = datetime(2026, 12, 2, 8, 30, tzinfo=timezone.utc)
+TOKEN = "T0k3n_" + "a" * 40
+HOST = "127.0.0.1:8774"
+SAME = "http://127.0.0.1:8774"
+LOGIN = "owner@example.com"
+PHONE = "https://merlin.example.ts.net:8444"
+
+
+class Clock:
+    def __init__(self):
+        self.t = NOW
+
+    def __call__(self):
+        return self.t
+
+
+class Html(HTMLParser):
+    """Every element with its attributes, the text, and the forms with their fields and buttons."""
+
+    def __init__(self, text: str):
+        super().__init__(convert_charrefs=True)
+        self.elements, self.forms, self.data = [], [], []
+        self._form = self._button = None
+        self.feed(text)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        self.elements.append((tag, attrs))
+        if tag == "form":
+            self._form = {"action": a.get("action"), "method": a.get("method"), "fields": {}, "buttons": []}
+            self.forms.append(self._form)
+        elif tag == "input" and self._form is not None and a.get("type") != "radio":
+            self._form["fields"][a["name"]] = a.get("value", "")
+        elif tag == "button" and self._form is not None:
+            self._button = {"name": a.get("name"), "value": a.get("value"), "formaction": a.get("formaction"),
+                            "label": ""}
+            self._form["buttons"].append(self._button)
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._form = None
+        elif tag == "button":
+            self._button = None
+
+    def handle_data(self, data):
+        self.data.append(data)
+        if self._button is not None:
+            self._button["label"] += data
+
+    @property
+    def text(self) -> str:
+        return "".join(self.data)
+
+    def tags(self) -> set[str]:
+        return {tag for tag, _ in self.elements}
+
+    def form_with(self, label: str) -> tuple[dict, dict]:
+        """The form with the button of this label, and that button."""
+        found = [(f, b) for f in self.forms for b in f["buttons"] if b["label"].strip() == label]
+        if len(found) != 1:
+            raise AssertionError(f"{len(found)} buttons {label!r}")
+        return found[0]
+
+
+class DashboardTestCase(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.clock = Clock()
+        self.store = Store.open(Path(d.name) / "state", AreaConfig(), self.clock)
+        self.addCleanup(self.store.close)
+        self.make()
+
+    def make(self, **kw):
+        self.log = io.StringIO()
+        self.dash = Dashboard(self.store, TOKEN, clock=self.clock, out=self.log, **kw)
+        self.handler = dashboard.make_handler(self.dash)
+
+    def http(self, method: str, path: str, body: bytes = b"", headers: dict | None = None) -> Response:
+        h = {"Host": HOST}
+        if method == "POST":
+            h.update({"Origin": SAME, "Content-Type": "application/x-www-form-urlencoded",
+                      "Content-Length": str(len(body))})
+        h.update(headers or {})
+        h = {k: v for k, v in h.items() if v is not None}
+        raw = (f"{method} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items())).encode("utf-8")
+        conn = FakeConnection(raw + b"\r\n" + body)
+        handler = self.handler(conn, ("127.0.0.1", 50000), object())
+        return Response(bytes(conn.sent), handler)
+
+    def get(self, path: str = "", **headers) -> Response:
+        return self.http("GET", f"/{TOKEN}/{path}", headers=headers)
+
+    def post(self, path: str, fields: dict | list, **headers) -> Response:
+        body = urllib.parse.urlencode(fields).encode()
+        return self.http("POST", f"/{TOKEN}/{path}", body, headers=headers)
+
+    def page(self, path: str = "") -> Html:
+        r = self.get(path)
+        self.assertEqual(r.status, 200, r.body)
+        return self.parse(r)
+
+    def parse(self, r: Response) -> Html:
+        text = r.body.decode()
+        self.assertNoScript(text)
+        return Html(text)
+
+    def follow(self, r: Response) -> Html:
+        self.assertEqual(r.status, 303, r.body)
+        location = r.headers["location"]
+        self.assertTrue(location.startswith(f"/{TOKEN}/"), location)
+        return self.parse(self.http("GET", location))
+
+    def submit(self, page: Html, label: str) -> Response:
+        """Press a button of a page: its form's fields plus the button's own name and value, to its action."""
+        form, button = page.form_with(label)
+        fields = dict(form["fields"])
+        if button["name"]:
+            fields[button["name"]] = button["value"]
+        action = button["formaction"] or form["action"]
+        return self.http("POST", action, urllib.parse.urlencode(fields).encode())
+
+    def assertNoScript(self, text: str):
+        self.assertNotIn("<script", text.lower())
+        for tag, attrs in Html(text).elements:
+            self.assertNotEqual(tag, "script")
+            for name, _ in attrs:
+                self.assertFalse(name.lower().startswith("on"), f"<{tag} {name}=…>")
+
+    def add(self, title, **kw):
+        kw.setdefault("source", "cli")
+        r = self.store.add(title, **kw)
+        self.assertTrue(r.created, title)
+        return r.task
+
+    def assertBare(self, r: Response, status: int):
+        self.assertEqual((r.status, r.body), (status, b""))
+        self.assertEqual(r.headers["content-length"], "0")
+
+
+class AccessTests(DashboardTestCase):
+    def test_wrong_or_missing_token_is_a_bare_404_for_every_method(self):
+        for path in ("/", "/favicon.ico", f"/{TOKEN[:-1]}/", f"/{TOKEN}x/", f"/{TOKEN.lower()}/", "/x/" + TOKEN,
+                     f"/{TOKEN}", f"/{TOKEN}/unbekannt", f"/{TOKEN}/eingang/x", f"/{TOKEN}/verworfen",
+                     f"/{TOKEN}/aufgabe/x/liste"):
+            for method in ("GET", "POST", "PUT"):
+                with self.subTest(path=path, method=method):
+                    self.assertBare(self.http(method, path, b"titel=x"), 404)
+        self.assertEqual(self.store.counts()["eingang"], 0)
+
+    def test_login(self):
+        self.assertEqual(self.get().status, 200)  # without a login the header is not needed
+        self.make(login=LOGIN)
+        self.assertBare(self.get(), 403)
+        self.assertBare(self.get(**{"Tailscale-User-Login": "other@example.com"}), 403)
+        self.assertBare(self.get(**{"Tailscale-User-Login": LOGIN + "x"}), 403)
+        self.assertBare(self.post("neu", {"titel": "x"}, **{"Tailscale-User-Login": "x"}), 403)
+        self.assertEqual(self.get(**{"Tailscale-User-Login": LOGIN}).status, 200)
+        self.assertEqual(self.post("neu", {"titel": "x"}, **{"Tailscale-User-Login": LOGIN}).status, 303)
+        self.assertBare(self.http("GET", "/nope/", headers={"Tailscale-User-Login": LOGIN}), 404)
+        self.assertEqual(self.store.counts()["eingang"], 1)
+
+    def test_origin_must_match_host_without_a_configured_origin(self):
+        for origin in (None, "null", "https://evil.example", "http://127.0.0.1:9999", "http://localhost:8774", ""):
+            with self.subTest(origin=origin):
+                self.assertBare(self.post("neu", {"titel": "Brille"}, Origin=origin), 403)
+        self.assertEqual(self.store.counts()["eingang"], 0)
+        r = self.post("neu", {"titel": "Brille"}, Origin="HTTP://127.0.0.1:8774")
+        self.assertEqual(r.status, 303)
+        self.assertTrue(r.headers["location"].startswith(f"/{TOKEN}/?hinweis="))
+        self.assertEqual(self.store.counts()["eingang"], 1)
+
+    def test_a_configured_origin(self):
+        self.make(origin=PHONE)
+        self.assertEqual(self.post("neu", {"titel": "Eins"}, Origin=PHONE).status, 303)
+        self.assertEqual(self.post("neu", {"titel": "Zwei"}, Origin="HTTPS://Merlin.Example.TS.net:8444").status,
+                         303)
+        for origin in ("https://evil.example", "https://merlin.example.ts.net:8443", "http://merlin.example.ts.net:8444",
+                       "null", None, SAME, PHONE + "/x"):
+            with self.subTest(origin=origin):
+                self.assertBare(self.post("neu", {"titel": "Drei"}, Origin=origin), 403)
+        self.assertEqual(self.store.counts()["eingang"], 2)
+        self.make(origin="https://merlin.example.ts.net")
+        self.assertEqual(self.post("neu", {"titel": "Vier"}, Origin="https://merlin.example.ts.net",
+                                   Host="127.0.0.1:8774").status, 303)
+        self.assertEqual(self.post("neu", {"titel": "Fünf"}, Origin="https://merlin.example.ts.net:443").status, 303)
+        self.assertEqual(self.store.counts()["eingang"], 4)
+
+    def test_methods_and_bodies(self):
+        self.assertBare(self.get("neu"), 405)
+        self.assertBare(self.get("aufgabe/1/liste"), 405)
+        self.assertBare(self.post("", {"titel": "x"}), 405)
+        self.assertBare(self.post("manifest.webmanifest", {"titel": "x"}), 405)
+        r = self.http("DELETE", f"/{TOKEN}/aufgabe/1/liste")
+        self.assertBare(r, 405)
+        self.assertEqual(r.headers["allow"], "GET, POST")
+        self.assertBare(self.http("HEAD", f"/{TOKEN}/"), 405)
+        self.assertBare(self.post("neu", {"titel": "x"}, **{"Content-Length": None}), 411)
+        self.assertBare(self.post("neu", {"titel": "x"}, **{"Content-Length": "-1"}), 400)
+        self.assertBare(self.http("POST", f"/{TOKEN}/neu", b"titel=" + b"x" * 17_000), 413)
+        self.assertBare(self.http("POST", f"/{TOKEN}/neu", b"titel=x", {"Content-Length": "20"}), 400)
+        self.assertBare(self.post("neu", {"titel": "x"}, **{"Content-Type": "text/plain"}), 415)
+        self.assertBare(self.http("POST", f"/{TOKEN}/neu", b"titel=%ff"), 400)
+        self.assertBare(self.http("POST", f"/{TOKEN}/neu", b"titel=a&titel=b"), 400)
+        self.assertBare(self.http("POST", f"/{TOKEN}/neu", "&".join(f"f{i}=1" for i in range(30)).encode()), 400)
+        self.assertEqual(self.store.counts()["eingang"], 0)
+        self.assertBare(self.get("?bereich=verein"), 404)
+        self.assertBare(self.get("?seite=0"), 404)
+        self.assertBare(self.get("?seite=x"), 404)
+        self.assertBare(self.http("GET", "/a b"), 400)
+
+    def test_headers_on_every_kind_of_response(self):
+        responses = {
+            "page": self.get(), "manifest": self.get("manifest.webmanifest"), "icon": self.get("icon-192.png"),
+            "redirect": self.post("neu", {"titel": "x"}), "404": self.http("GET", "/"),
+            "403": self.post("neu", {"titel": "y"}, Origin=None), "405": self.get("neu"),
+            "400": self.http("GET", "/a b"),
+        }
+        for kind, r in responses.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(r.headers["content-security-policy"], CSP)
+                self.assertEqual(r.headers["content-security-policy"],
+                                 "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; "
+                                 "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+                self.assertEqual(r.headers["cache-control"], "no-store")
+                self.assertEqual(r.headers["x-content-type-options"], "nosniff")
+                self.assertEqual(r.headers["referrer-policy"], "no-referrer")
+                self.assertEqual(r.headers["server"], "merlin-desk")
+                self.assertNotIn("python", json.dumps(r.headers).lower())
+                if r.status >= 400:
+                    self.assertEqual(r.body, b"")
+        self.assertEqual(responses["page"].headers["content-type"], "text/html; charset=utf-8")
+
+
+class PageTests(DashboardTestCase):
+    def test_tabs_counts_filter_and_the_last_30_days(self):
+        self.add("Brille abholen")
+        self.add("Angebot schreiben", list="naechste", area="beruflich", area_reason="gesagt")
+        self.add("Unterlagen", list="warten", person="Steuerberater")
+        old = self.add("Alt erledigt")
+        self.clock.t = NOW - timedelta(days=31)
+        self.store.done(old.id, source="cli")
+        self.clock.t = NOW - timedelta(days=1)
+        self.store.done(self.add("Neu erledigt").id, source="cli")
+        self.clock.t = NOW
+        p = self.page()
+        for label in ("Eingang 1", "Nächste Schritte 1", "Warten auf 1", "Irgendwann/Vielleicht 0", "Erledigt 1"):
+            self.assertIn(label, p.text)
+        current = [dict(a)["href"] for t, a in p.elements if dict(a).get("aria-current") == "page"]
+        self.assertEqual(current, [f"/{TOKEN}/", f"/{TOKEN}/"])  # the tab Eingang and the filter Alle
+        done = self.page("erledigt")
+        self.assertIn("Neu erledigt", done.text)
+        self.assertIn("erledigt am 01.12.2026", done.text)
+        self.assertNotIn("Alt erledigt", done.text)
+        self.assertNotIn("Verworfen", self.page().text.replace("Verwerfen", ""))
+        work = self.page("naechste?bereich=beruflich")
+        self.assertIn("Angebot schreiben", work.text)
+        self.assertIn("Eingang 0", work.text)
+        self.assertIn("Nächste Schritte 1", work.text)
+        self.assertNotIn("Angebot", self.page("naechste?bereich=privat").text)
+        for label in ("Alle", "Privat", "Beruflich"):
+            self.assertIn(label, work.text)
+        self.assertIn(f"/{TOKEN}/warten?bereich=beruflich", [dict(a).get("href") for _, a in work.elements])
+
+    def test_waiting_shows_the_person_and_the_days(self):
+        self.clock.t = NOW - timedelta(days=3)
+        self.add("Unterlagen", list="warten", person="Frau Kern")
+        self.clock.t = NOW - timedelta(days=1, hours=1)
+        self.add("Rechnung", list="warten", person="Herr Ost")
+        self.clock.t = NOW
+        self.add("Antwort", list="warten", person="Anna")
+        p = self.page("warten")
+        self.assertIn("wartet auf Frau Kern seit 3 Tagen", p.text)
+        self.assertIn("wartet auf Herr Ost seit 1 Tag", p.text)
+        self.assertIn("wartet auf Anna seit heute", p.text)
+        self.assertEqual([f for f in p.forms if f["fields"].get("ziel") == "warten"], [])  # no own button
+
+    def test_actions_per_task(self):
+        t = self.add("Brille abholen")
+        p = self.page()
+        form, tick = p.form_with("Erledigt")
+        self.assertEqual((form["action"], form["method"], tick["value"]), (f"/{TOKEN}/aufgabe/{t.id}/liste", "post",
+                                                                           "erledigt"))
+        labels = [b["label"] for b in form["buttons"]]
+        self.assertEqual(labels, ["Erledigt", "Nächste Schritte", "Irgendwann/Vielleicht", "Verwerfen",
+                                  "→ beruflich"])
+        _, area = p.form_with("→ beruflich")
+        self.assertEqual(area["formaction"], f"/{TOKEN}/aufgabe/{t.id}/bereich")
+        wait, _ = p.form_with("Warten auf")
+        self.assertEqual(wait["fields"]["ziel"], "warten")
+        self.assertIn("person", wait["fields"])
+        self.assertIn("Erfassen", [b["label"] for f in p.forms for b in f["buttons"]])
+
+    def test_paging(self):
+        for i in range(25):
+            self.add(f"Aufgabe {i} " + "xyz"[i % 3] * (i + 1))
+        p = self.page()
+        self.assertIn("Seite 1 von 2", p.text)
+        self.assertIn(f"/{TOKEN}/?seite=2", [dict(a).get("href") for _, a in p.elements])
+        second = self.page("?seite=2")
+        self.assertIn("Seite 2 von 2", second.text)
+        self.assertEqual(len([f for f in second.forms if f["fields"].get("ziel") == "warten"]), 5)
+        self.assertEqual(self.page("?seite=3").text.count("Keine Aufgaben."), 1)
+
+    def test_task_text_is_escaped(self):
+        self.add("<b onclick=x>", note='"><img src=x>')
+        self.add("Warten <i>", list="warten", person="<i>")
+        for path in ("", "warten"):
+            self.assertFalse({"b", "img", "i"} & self.page(path).tags())
+        text = self.get().body.decode()
+        self.assertIn("&lt;b onclick=x&gt;", text)
+        self.assertIn("&quot;&gt;&lt;img src=x&gt;", text)
+        self.assertIn('<b onclick=x>', self.page().text)
+        self.assertIn("wartet auf <i> seit heute", self.page("warten").text)
+        self.assertIn("&lt;i&gt;", self.get("warten").body.decode())
+
+    def test_no_script_on_any_page(self):
+        self.add("<script>alert(1)</script>", note="<SCRIPT src=x></SCRIPT> onload=x")
+        self.add("x onmouseover=y", list="warten", person='"><script>')
+        self.store.done(self.add("Fertig <script>").id, source="cli")
+        for liste in ("", "naechste", "warten", "irgendwann", "erledigt"):
+            for query in ("", "?bereich=privat", "?bereich=beruflich", "?seite=2"):
+                with self.subTest(liste=liste, query=query):
+                    self.page(liste + query)  # checked in parse
+
+    def test_a_store_error_on_a_page(self):
+        with mock.patch.object(self.store, "counts", side_effect=StoreError(store_module.BUSY)):
+            r = self.get()
+        self.assertEqual(r.status, 503)
+        self.assertIn("Der Speicher ist gerade belegt.", self.parse(r).text)
+        self.assertNotIn("desk.db", r.body.decode())
+
+
+class FormTests(DashboardTestCase):
+    def test_add_with_rules_switch_duplicate_and_anyway(self):
+        self.store.add_rule("Kunde Meier", "beruflich")
+        p = self.follow(self.post("neu", {"titel": "Angebot für Kunde Meier", "bereich": "auto"}))
+        self.assertIn("Angelegt in Eingang: Angebot für Kunde Meier (beruflich, Regel „Kunde Meier“)", p.text)
+        p = self.follow(self.post("neu", {"titel": "Brille abholen", "bereich": "beruflich"}))
+        self.assertIn("(beruflich, gesagt)", p.text)
+        p = self.follow(self.post("neu", {"titel": "Paket holen"}))
+        self.assertIn("(privat, Standard)", p.text)
+        tasks = {t.title: t for t in self.store.list().items}
+        self.assertEqual(tasks["Brille abholen"].area, "beruflich")
+        self.assertEqual(tasks["Brille abholen"].source, "dashboard")
+
+        r = self.post("neu", {"titel": "brille abholen!", "bereich": "privat", "zurueck_liste": "naechste",
+                              "zurueck_bereich": "privat", "zurueck_seite": "1"})
+        self.assertTrue(r.headers["location"].startswith(f"/{TOKEN}/naechste?bereich=privat&hinweis="))
+        p = self.follow(r)
+        self.assertIn("schon da: #2 Brille abholen (Eingang)", p.text)
+        form, _ = p.form_with("Trotzdem anlegen")
+        self.assertEqual((form["action"], form["fields"]["titel"], form["fields"]["bereich"],
+                          form["fields"]["trotzdem"]), (f"/{TOKEN}/neu", "brille abholen!", "privat", "1"))
+        self.assertEqual(form["fields"]["zurueck_liste"], "naechste")
+        self.assertEqual(self.store.counts()["eingang"], 3)
+        r = self.submit(p, "Trotzdem anlegen")
+        self.assertTrue(r.headers["location"].startswith(f"/{TOKEN}/naechste?bereich=privat&hinweis="))
+        self.assertIn("Angelegt in Eingang: brille abholen! (privat, gesagt)", self.follow(r).text)
+        self.assertEqual(self.store.counts()["eingang"], 4)
+
+        p = self.follow(self.post("neu", {"titel": "  "}))
+        self.assertIn("Der Titel ist leer.", p.text)
+        p = self.follow(self.post("neu", {"titel": "x", "bereich": "verein"}))
+        self.assertIn("Unbekannter Bereich „verein“", p.text)
+        self.assertEqual(self.store.counts()["eingang"], 4)
+
+    def test_the_redirect_uses_only_valid_values(self):
+        r = self.post("neu", {"titel": "x", "zurueck_liste": "verworfen", "zurueck_bereich": "<b>",
+                              "zurueck_seite": "99999999"})
+        self.assertRegex(r.headers["location"], rf"^/{TOKEN}/\?hinweis=[A-Za-z0-9_-]+$")
+        r = self.post("neu", {"titel": "y", "zurueck_liste": "warten", "zurueck_bereich": "beruflich",
+                              "zurueck_seite": "2"})
+        self.assertRegex(r.headers["location"], rf"^/{TOKEN}/warten\?bereich=beruflich&seite=2&hinweis=")
+
+    def test_tick_move_wait_and_area(self):
+        t = self.add("Brille abholen")
+        p = self.follow(self.submit(self.page(), "Nächste Schritte"))
+        self.assertIn(f"#{t.id} steht jetzt in Nächste Schritte.", p.text)
+        self.assertEqual(self.store.get(t.id).list, "naechste")
+        self.assertRaises(AssertionError, p.form_with, "Rückgängig")
+
+        p = self.follow(self.post(f"aufgabe/{t.id}/liste", {"ziel": "warten", "person": " "}))
+        self.assertIn("fehlt, auf wen gewartet wird", p.text)
+        p = self.follow(self.post(f"aufgabe/{t.id}/liste", {"ziel": "warten", "person": "Optiker"}))
+        self.assertEqual(self.store.get(t.id).waiting_for, "Optiker")
+
+        p = self.follow(self.submit(self.page("warten"), "→ beruflich"))
+        self.assertIn(f"#{t.id} ist jetzt beruflich.", p.text)
+        self.assertRaises(AssertionError, p.form_with, "Rückgängig")
+        self.assertEqual(self.store.history(t.id)[-1].source, "dashboard")
+        self.assertEqual((self.store.history(t.id)[-1].field, self.store.history(t.id)[-1].new), ("area", "beruflich"))
+
+        p = self.follow(self.submit(self.page("warten"), "Erledigt"))
+        self.assertIn(f"#{t.id} „Brille abholen“ erledigt.", p.text)
+        self.assertEqual(self.store.get(t.id).list, "erledigt")
+        p = self.follow(self.post(f"aufgabe/{t.id}/liste", {"ziel": "erledigt"}))
+        self.assertIn("steht schon in Erledigt", p.text)
+        p = self.follow(self.post("aufgabe/99/liste", {"ziel": "erledigt"}))
+        self.assertIn("Keine Aufgabe #99.", p.text)
+        self.assertTrue(all(e.source == "dashboard" for e in self.store.history(t.id)[1:]))
+
+    def test_a_closed_task_back_next_to_a_duplicate(self):
+        a = self.add("Brille abholen")
+        self.store.done(a.id, source="cli")
+        self.add("brille abholen!")
+        p = self.follow(self.submit(self.page("erledigt"), "Nächste Schritte"))
+        self.assertIn(f"#{a.id} nicht verschoben, schon offen: #2 brille abholen! (Eingang)", p.text)
+        self.assertEqual(self.store.get(a.id).list, "erledigt")
+        self.follow(self.submit(p, "Trotzdem verschieben"))
+        self.assertEqual(self.store.get(a.id).list, "naechste")
+
+    def test_nothing_is_deleted(self):
+        t = self.add("Brille abholen")
+        self.follow(self.submit(self.page(), "Verwerfen"))
+        self.assertEqual(self.store.get(t.id).list, "verworfen")
+        self.assertNotIn("Brille", self.page().text)
+        for method in ("DELETE", "PUT", "PATCH"):
+            self.assertBare(self.http(method, f"/{TOKEN}/aufgabe/{t.id}/liste"), 405)
+        self.assertEqual(self.store.get(t.id).title, "Brille abholen")
+
+
+class UndoTests(DashboardTestCase):
+    def test_undo_a_drop(self):
+        t = self.add("Brille abholen", list="naechste")
+        p = self.follow(self.submit(self.page("naechste"), "Verwerfen"))
+        self.assertIn(f"#{t.id} „Brille abholen“ verworfen.", p.text)
+        form, _ = p.form_with("Rückgängig")
+        self.assertEqual(form["action"], f"/{TOKEN}/aufgabe/{t.id}/liste")
+        self.assertEqual(form["fields"]["ziel"], "naechste")
+        self.assertNotIn("trotzdem", form["fields"])
+        self.assertNotIn("person", form["fields"])
+        self.assertEqual(self.submit(p, "Rückgängig").status, 303)
+        self.assertEqual(self.store.get(t.id).list, "naechste")
+        moves = [(e.old, e.new, e.source) for e in self.store.history(t.id) if e.field == "list"][1:]
+        self.assertEqual(moves, [("naechste", "verworfen", "dashboard"), ("verworfen", "naechste", "dashboard")])
+
+    def test_undo_a_tick_in_waiting_keeps_person_and_days(self):
+        self.clock.t = NOW - timedelta(days=3)
+        t = self.add("Unterlagen", list="warten", person="Frau Kern")
+        since = t.waiting_since
+        self.clock.t = NOW
+        p = self.follow(self.submit(self.page("warten"), "Erledigt"))
+        form, _ = p.form_with("Rückgängig")
+        self.assertEqual((form["fields"]["ziel"], form["fields"]["person"], form["fields"]["seit"]),
+                         ("warten", "Frau Kern", since))
+        p = self.follow(self.submit(p, "Rückgängig"))
+        back = self.store.get(t.id)
+        self.assertEqual((back.list, back.waiting_for, back.waiting_since), ("warten", "Frau Kern", since))
+        self.assertIn("wartet auf Frau Kern seit 3 Tagen", self.page("warten").text)
+        moves = [(e.old, e.new, e.source) for e in self.store.history(t.id) if e.field == "list"][1:]
+        self.assertEqual(moves, [("warten", "erledigt", "dashboard"), ("erledigt", "warten", "dashboard")])
+
+    def test_undo_next_to_a_duplicate(self):
+        self.clock.t = NOW - timedelta(days=2)
+        a = self.add("Unterlagen holen", list="warten", person="Frau Kern")
+        self.clock.t = NOW
+        p = self.follow(self.submit(self.page("warten"), "Verwerfen"))
+        self.follow(self.post("neu", {"titel": "unterlagen holen!"}))
+        self.assertEqual(self.store.counts()["eingang"], 1)
+        p = self.follow(self.submit(p, "Rückgängig"))
+        self.assertIn(f"#{a.id} nicht verschoben, schon offen: #2 unterlagen holen! (Eingang)", p.text)
+        self.assertEqual(self.store.get(a.id).list, "verworfen")
+        form, _ = p.form_with("Trotzdem verschieben")
+        self.assertEqual((form["fields"]["person"], form["fields"]["seit"], form["fields"]["trotzdem"]),
+                         ("Frau Kern", a.waiting_since, "1"))
+        self.follow(self.submit(p, "Trotzdem verschieben"))
+        back = self.store.get(a.id)
+        self.assertEqual((back.list, back.waiting_for, back.waiting_since), ("warten", "Frau Kern", a.waiting_since))
+
+    def test_the_undo_note_is_escaped(self):
+        t = self.add("<b onclick=x>", list="warten", person="<i>")
+        r = self.submit(self.page("warten"), "Verwerfen")
+        page = self.http("GET", r.headers["location"])
+        text = page.body.decode()
+        p = self.parse(page)
+        self.assertFalse({"b", "i", "img"} & p.tags())
+        self.assertIn("&lt;b onclick=x&gt;", text)
+        form, _ = p.form_with("Rückgängig")
+        self.assertEqual(form["fields"]["person"], "<i>")
+        self.follow(self.submit(p, "Rückgängig"))
+        self.assertEqual(self.store.get(t.id).waiting_for, "<i>")
+
+
+class NoteTests(DashboardTestCase):
+    def test_a_note_is_shown_once_and_expires(self):
+        r = self.post("neu", {"titel": "Brille"})
+        location = r.headers["location"]
+        self.assertIn("Angelegt", self.parse(self.http("GET", location)).text)
+        self.assertNotIn("Angelegt", self.parse(self.http("GET", location)).text)
+        r = self.post("neu", {"titel": "Paket"})
+        self.clock.t = NOW + timedelta(minutes=16)
+        self.assertNotIn("Angelegt", self.parse(self.http("GET", r.headers["location"])).text)
+        self.assertEqual(self.get("?hinweis=unbekannt").status, 200)
+
+    def test_at_most_100_notes(self):
+        keys = [self.dash.put_note(dashboard.Note(str(i))) for i in range(101)]
+        self.assertIsNone(self.dash.take_note(keys[0]))
+        self.assertEqual(self.dash.take_note(keys[100]).text, "100")
+
+
+class AppTests(DashboardTestCase):
+    def test_manifest_and_head(self):
+        r = self.get("manifest.webmanifest")
+        self.assertEqual(r.headers["content-type"], "application/manifest+json; charset=utf-8")
+        m = json.loads(r.body)
+        self.assertEqual((m["name"], m["short_name"], m["lang"], m["display"]),
+                         ("Merlins Schreibtisch", "Merlin", "de", "standalone"))
+        self.assertEqual((m["start_url"], m["scope"]), (f"/{TOKEN}/", f"/{TOKEN}/"))
+        self.assertRegex(m["theme_color"], r"^#[0-9a-f]{6}$")
+        self.assertEqual({i["src"]: i["sizes"] for i in m["icons"]},
+                         {f"/{TOKEN}/icon-192.png": "192x192", f"/{TOKEN}/icon-512.png": "512x512"})
+        head = {(t, a.get("name") or a.get("rel"), a.get("content") or a.get("href"))
+                for t, attrs in self.page().elements for a in [dict(attrs)]}
+        for item in [("meta", "apple-mobile-web-app-capable", "yes"), ("meta", "mobile-web-app-capable", "yes"),
+                     ("meta", "apple-mobile-web-app-title", "Merlin"),
+                     ("meta", "viewport", "width=device-width, initial-scale=1, viewport-fit=cover"),
+                     ("link", "manifest", f"/{TOKEN}/manifest.webmanifest"),
+                     ("link", "apple-touch-icon", f"/{TOKEN}/apple-touch-icon.png")]:
+            self.assertIn(item, head)
+        self.assertIn("apple-mobile-web-app-status-bar-style", {n for _, n, _ in head})
+
+    def test_icons(self):
+        for name, size in (("apple-touch-icon.png", 180), ("icon-192.png", 192), ("icon-512.png", 512)):
+            with self.subTest(name=name):
+                r = self.get(name)
+                self.assertEqual((r.status, r.headers["content-type"]), (200, "image/png"))
+                data = r.body
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                pos, chunks = 8, {}
+                while pos < len(data):
+                    length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+                    body = data[pos + 8:pos + 8 + length]
+                    self.assertEqual(struct.unpack(">I", data[pos + 8 + length:pos + 12 + length])[0],
+                                     zlib.crc32(kind + body))
+                    chunks[kind] = body
+                    pos += 12 + length
+                self.assertEqual(list(chunks), [b"IHDR", b"IDAT", b"IEND"])
+                self.assertEqual(struct.unpack(">IIBBBBB", chunks[b"IHDR"]), (size, size, 8, 2, 0, 0, 0))
+                raw = zlib.decompress(chunks[b"IDAT"])
+                self.assertEqual(len(raw), size * (1 + 3 * size))
+                self.assertIn(b"\xff\xff\xff", raw)  # the check mark
+
+    def test_mobile_first_css(self):
+        text = self.get().body.decode()
+        self.assertIn("prefers-color-scheme: dark", text)
+        self.assertIn("color-scheme:light dark", text)
+        self.assertIn("min-height:44px", text)
+        self.assertIn("min-width:44px", text)
+        self.assertIn("overflow-wrap:anywhere", text)
+        style = re.search(r"<style>(.*)</style>", text, re.S).group(1)
+        for value in re.findall(r"width:\s*(\d+)px", style):
+            self.assertLessEqual(int(value), 375)
+        self.assertNotIn(" style=", text)
+
+
+class LogTests(DashboardTestCase):
+    def test_the_log_has_no_token_task_text_login_or_origin(self):
+        self.make(login=LOGIN, origin=PHONE)
+        who = {"Tailscale-User-Login": LOGIN, "Origin": PHONE}
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.post("neu", {"titel": "GEHEIM-TITEL"}, **who)
+            self.post("neu", {"titel": "geheim titel"}, **who)
+            t = self.store.list().items[0]
+            self.post(f"aufgabe/{t.id}/liste", {"ziel": "warten", "person": "GEHEIM-PERSON"}, **who)
+            self.get("warten", **who)
+            self.get("?bereich=beruflich", **who)
+            self.get("manifest.webmanifest", **who)
+            self.get("icon-192.png", **who)
+            self.get(**{"Tailscale-User-Login": "fremd@example.com"})
+            self.post("neu", {"titel": "GEHEIM"}, **{"Tailscale-User-Login": LOGIN, "Origin": "https://evil"})
+            self.http("GET", f"/{TOKEN[:-1]}/")
+            self.http("GET", f"/{TOKEN}/nope?q=GEHEIM", headers=who)
+            self.http("PUT", f"/{TOKEN}/", headers=who)
+        log = self.log.getvalue()
+        self.assertEqual(len(log.splitlines()), 12)
+        for line in log.splitlines():
+            self.assertRegex(line, r"^dashboard page=[a-z-]+ status=\d{3}$")
+        everything = log + out.getvalue() + err.getvalue()
+        for secret in (TOKEN, TOKEN[:-1], "GEHEIM", "geheim", LOGIN, "merlin.example", "fremd", "evil"):
+            self.assertNotIn(secret, everything)
+        self.assertIn("dashboard page=neu status=303", log)
+        self.assertIn("dashboard page=- status=404", log)
+        self.assertIn("dashboard page=neu status=403", log)
+
+
+class ThreadTests(DashboardTestCase):
+    def test_two_adds_of_the_same_title_at_once_create_one_task(self):
+        barrier = threading.Barrier(2)
+        results = []
+
+        def run():
+            barrier.wait()
+            results.append(self.post("neu", {"titel": "Brille abholen"}))
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([r.status for r in results], [303, 303])
+        self.assertEqual(self.store.counts()["eingang"], 1)
+        notes = sorted(self.follow(r).text for r in results)
+        self.assertEqual(sum("schon da: #1 Brille abholen (Eingang)" in n for n in notes), 1)
+        self.assertEqual(sum("Angelegt in Eingang: Brille abholen" in n for n in notes), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

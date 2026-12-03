@@ -486,6 +486,53 @@ class FindAndListTests(StoreTestCase):
         self.assertEqual([t.id for t in self.s.list(list="erledigt", order="oldest").items], [b.id, a.id])
 
 
+    def test_done_of_the_last_days(self):
+        old, recent, other = self.add("Alpha"), self.add("Beta"), self.add("Gamma", area="beruflich",
+                                                                          area_reason="gesagt")
+        self.s.done(old.id, source="cli")
+        self.clock.tick(days=30)
+        self.s.done(recent.id, source="cli")
+        self.s.done(other.id, source="cli")
+        self.clock.tick(days=1)  # old was closed 31 days ago, the others 1 day ago
+        self.assertEqual([t.id for t in self.s.list(list="erledigt", closed_days=30).items], [other.id, recent.id])
+        self.assertEqual(self.s.list(list="erledigt", closed_days=30).total, 2)
+        self.assertEqual(self.s.list(list="erledigt", closed_days=31).total, 3)
+        self.assertEqual(self.s.list(list="erledigt").total, 3)
+        self.assertEqual([t.id for t in self.s.list(list="erledigt", area="privat", closed_days=30).items],
+                         [recent.id])
+        self.assertEqual(self.s.counts(closed_days=30)["erledigt"], 2)
+        self.assertEqual(self.s.counts("beruflich", closed_days=30)["erledigt"], 1)
+        self.assertEqual(self.s.counts()["erledigt"], 3)
+        for kw in ({"list": "naechste", "closed_days": 30}, {"closed_days": 30},
+                   {"list": "erledigt", "closed_days": 0}, {"list": "erledigt", "closed_days": True}):
+            with self.subTest(kw=kw), self.assertRaises(StoreError):
+                self.s.list(**kw)
+        with self.assertRaises(StoreError):
+            self.s.counts(closed_days=-1)
+
+    def test_move_to_waiting_with_an_earlier_start(self):
+        t = self.add("Unterlagen", list="warten", person="Frau Kern")
+        self.clock.tick(days=3)
+        self.s.done(t.id, source="dashboard")
+        back = self.s.move(t.id, "warten", person="Frau Kern", since="2026-12-02T08:00:00Z", source="dashboard")
+        self.assertEqual((back.list, back.waiting_for, back.waiting_since),
+                         ("warten", "Frau Kern", "2026-12-02T08:00:00Z"))
+        self.assertEqual(self.s.history(t.id)[-2:], [
+            Event("list", "erledigt", "warten", "2026-12-05T08:00:00Z", "dashboard"),
+            Event("person", None, "Frau Kern", "2026-12-05T08:00:00Z", "dashboard"),
+        ])
+        self.s.done(t.id, source="cli")
+        before = self.s.history(t.id)
+        for to, since in (("naechste", "2026-12-02T08:00:00Z"), ("warten", "2026-12-02 08:00"),
+                          ("warten", "gestern"), ("warten", "2026-12-05T08:00:01Z"), ("warten", 5)):
+            with self.subTest(to=to, since=since), self.assertRaises(StoreError):
+                self.s.move(t.id, to, person="Frau Kern" if to == "warten" else None, since=since, source="cli")
+        self.assertEqual(self.s.history(t.id), before)
+        self.assertEqual(self.s.get(t.id).list, "erledigt")
+        self.assertEqual(self.s.move(t.id, "warten", person="Frau Kern", source="cli").waiting_since,
+                         "2026-12-05T08:00:00Z")
+
+
 class ThreadTests(StoreTestCase):
     def test_a_store_can_be_used_from_another_thread(self):
         results = []

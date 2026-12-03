@@ -1,0 +1,641 @@
+"""The dashboard for the owner: one server-rendered page per list on 127.0.0.1, reached through `tailscale serve`.
+
+No script anywhere: every change is a plain form (POST, then a 303 redirect back to the page). Every page lives
+under a secret path token (`dashboard-token` in the config directory), because other users of the machine can reach
+loopback; when `[dashboard] login` is set the `Tailscale-User-Login` header (set by tailscale serve and stripped
+from what clients send) must equal it. A POST must come from the dashboard's own origin.
+
+Every task operation is a call of the store; the dashboard has no SQL of its own. Results of a POST that a redirect
+cannot carry without putting task text into the URL (a duplicate, an error, "Rückgängig") are kept in memory for a
+short time under a random key and shown once.
+
+The log (stdout) gets one line per request with the page name and the status. Never the path (it holds the token),
+the query, form values, the login or any header.
+"""
+from __future__ import annotations
+
+import hmac
+import html
+import json
+import secrets
+import struct
+import sys
+import threading
+import urllib.parse
+import zlib
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, TextIO
+
+from .config import normalise_origin
+from .store import AREA_REASON_NAMES, LIST_NAMES, STAMP, DuplicateError, Store, StoreError, Task
+
+ADDRESS = "127.0.0.1"
+SOURCE = "dashboard"
+TABS = ("eingang", "naechste", "warten", "irgendwann", "erledigt")
+DONE_DAYS = 30
+PAGE_SIZE = 20
+MAX_BODY = 16_000
+MAX_FIELDS = 20
+MAX_PAGE = 10_000
+NOTE_TTL = timedelta(minutes=15)
+MAX_NOTES = 100
+ICONS = {"apple-touch-icon.png": 180, "icon-192.png": 192, "icon-512.png": 512}
+THEME = "#2f5d50"
+THEME_DARK = "#121614"
+
+CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; form-action 'self'; "
+       "base-uri 'none'; frame-ancestors 'none'")
+SECURITY_HEADERS = (
+    ("Content-Security-Policy", CSP),
+    ("Cache-Control", "no-store"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+)
+HTML_TYPE = "text/html; charset=utf-8"
+
+# What a move button says, by its target list.
+MOVE_LABELS = {"eingang": "Eingang", "naechste": "Nächste Schritte", "irgendwann": "Irgendwann/Vielleicht",
+               "erledigt": "Erledigt", "verworfen": "Verwerfen"}
+CLOSED_WORDS = {"erledigt": "erledigt", "verworfen": "verworfen"}
+
+
+def esc(value: object) -> str:
+    """Every dynamic value goes into the page through this, as text or as a double-quoted attribute value."""
+    return html.escape(str(value), quote=True)
+
+
+@dataclass(frozen=True)
+class Action:
+    """A form under a note: a button that posts the hidden fields to a path under the token."""
+    label: str
+    path: str
+    fields: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class Note:
+    """The result of a POST, shown once on the page the redirect leads to."""
+    text: str
+    error: bool = False
+    action: Action | None = None
+
+
+@dataclass(frozen=True)
+class Back:
+    """The page a POST came from and goes back to; only validated values."""
+    liste: str = "eingang"
+    area: str | None = None
+    page: int = 1
+
+
+@dataclass
+class _Notes:
+    entries: dict[str, tuple[datetime, Note]] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+class Dashboard:
+    """The pages, the forms and the notes. One instance serves every thread."""
+
+    def __init__(self, store: Store, token: str, *, login: str | None = None, origin: str | None = None,
+                 clock: Callable[[], datetime], out: TextIO | None = None):
+        self.store = store
+        self.token = token
+        self.login = login
+        self.origin = origin
+        self.clock = clock
+        self._out = out
+        self._log_lock = threading.Lock()
+        self._notes = _Notes()
+
+    @property
+    def areas(self) -> tuple[str, ...]:
+        return self.store.areas.names
+
+    def log(self, page: str, status: int, extra: str = "") -> None:
+        out = self._out or sys.stdout
+        with self._log_lock:
+            out.write(f"dashboard page={page} status={status}{extra}\n")
+            out.flush()
+
+    # -- access ------------------------------------------------------------------------------------------------
+
+    def token_matches(self, segment: str) -> bool:
+        return hmac.compare_digest(segment.encode("utf-8", "replace"), self.token.encode())
+
+    def login_allowed(self, header: str | None) -> bool:
+        if self.login is None:
+            return True
+        # Headers arrive decoded as ISO-8859-1, so this gives back the bytes that were sent.
+        presented = header.encode("latin-1", "replace") if header is not None else b""
+        return hmac.compare_digest(presented, self.login.encode())
+
+    def origin_allowed(self, origin: str | None, host: str | None) -> bool:
+        """With `[dashboard] origin` the Origin header must be that address (Host is not read: the proxy may
+        rewrite it); without it the host of the Origin header must equal the Host header."""
+        if origin is None or origin.strip().lower() == "null":
+            return False
+        if self.origin is not None:
+            return normalise_origin(origin.strip()) == self.origin
+        try:
+            netloc = urllib.parse.urlsplit(origin.strip()).netloc.lower()
+        except ValueError:
+            return False
+        return bool(netloc) and host is not None and netloc == host.strip().lower()
+
+    # -- notes -------------------------------------------------------------------------------------------------
+
+    def put_note(self, note: Note) -> str:
+        key = secrets.token_urlsafe(16)
+        now = self.clock()
+        with self._notes.lock:
+            entries = self._notes.entries
+            for k in [k for k, (expires, _) in entries.items() if expires <= now]:
+                del entries[k]
+            while len(entries) >= MAX_NOTES:
+                del entries[next(iter(entries))]  # the oldest
+            entries[key] = (now + NOTE_TTL, note)
+        return key
+
+    def take_note(self, key: str | None) -> Note | None:
+        if not key:
+            return None
+        with self._notes.lock:
+            found = self._notes.entries.pop(key, None)
+        if found is None or found[0] <= self.clock():
+            return None
+        return found[1]
+
+    # -- urls --------------------------------------------------------------------------------------------------
+
+    def url(self, path: str = "", **query: Any) -> str:
+        params = [(k, str(v)) for k, v in query.items() if v is not None]
+        return f"/{self.token}/{path}" + (f"?{urllib.parse.urlencode(params)}" if params else "")
+
+    def page_url(self, back: Back, hinweis: str | None = None, liste: str | None = None,
+                 area: str | None | bool = False, page: int | None = None) -> str:
+        liste = back.liste if liste is None else liste
+        area = back.area if area is False else area
+        page = back.page if page is None else page
+        return self.url("" if liste == "eingang" else liste, bereich=area, seite=page if page > 1 else None,
+                        hinweis=hinweis)
+
+    # -- posts -------------------------------------------------------------------------------------------------
+
+    def back_from(self, fields: dict[str, str]) -> Back:
+        liste = fields.get("zurueck_liste", "")
+        area = fields.get("zurueck_bereich", "")
+        page = fields.get("zurueck_seite", "")
+        return Back(liste if liste in TABS else "eingang", area if area in self.areas else None,
+                    int(page) if page.isdigit() and 1 <= int(page) <= MAX_PAGE else 1)
+
+    def post_add(self, fields: dict[str, str]) -> Note:
+        title = fields.get("titel", "")
+        chosen = fields.get("bereich", "auto") or "auto"
+        area, reason = (None, None) if chosen == "auto" else (chosen, "gesagt")
+        r = self.store.add(title, area=area, area_reason=reason, source=SOURCE, force=fields.get("trotzdem") == "1")
+        if not r.created:
+            d = r.duplicate_of
+            again = Action("Trotzdem anlegen", "neu", (("titel", title), ("bereich", chosen), ("trotzdem", "1")))
+            return Note(f"schon da: #{d.id} {d.title} ({LIST_NAMES[d.list]})", action=again)
+        why = f"Regel „{r.rule.phrase}“" if r.area_reason == "regel" else AREA_REASON_NAMES[r.area_reason]
+        return Note(f"Angelegt in {LIST_NAMES[r.task.list]}: {r.task.title} ({r.task.area}, {why})")
+
+    def post_move(self, task_id: int, fields: dict[str, str]) -> Note:
+        to = fields.get("ziel", "")
+        person = fields.get("person") if to == "warten" else None
+        since = (fields.get("seit") or None) if to == "warten" else None
+        before = self.store.get(task_id)
+        try:
+            task = self.store.move(task_id, to, person=person, since=since, source=SOURCE,
+                                   force=fields.get("trotzdem") == "1")
+        except DuplicateError as e:
+            again = [("ziel", to)] + ([("person", person or "")] if to == "warten" else [])
+            again += [("seit", since)] if since else []
+            return Note(str(e), error=True,
+                        action=Action("Trotzdem verschieben", f"aufgabe/{task_id}/liste",
+                                      tuple(again) + (("trotzdem", "1"),)))
+        if task.list in CLOSED_WORDS:
+            undo = [("ziel", before.list)]
+            if before.list == "warten":
+                undo += [("person", before.waiting_for or ""), ("seit", before.waiting_since or "")]
+            return Note(f"#{task.id} „{task.title}“ {CLOSED_WORDS[task.list]}.",
+                        action=Action("Rückgängig", f"aufgabe/{task_id}/liste", tuple(undo)))
+        return Note(f"#{task.id} steht jetzt in {LIST_NAMES[task.list]}.")
+
+    def post_area(self, task_id: int, fields: dict[str, str]) -> Note:
+        r = self.store.change(task_id, area=fields.get("bereich", ""), source=SOURCE)
+        return Note(f"#{r.task.id} ist jetzt {r.task.area}.")
+
+    # -- the page ----------------------------------------------------------------------------------------------
+
+    def render(self, liste: str, area: str | None, page: int, note: Note | None) -> bytes:
+        counts = self.store.counts(area, closed_days=DONE_DAYS)
+        tasks = self.store.list(liste, area, page, limit=PAGE_SIZE,
+                                closed_days=DONE_DAYS if liste == "erledigt" else None)
+        back = Back(liste, area, page)
+        parts = [self._add_form(back), self._note(note, back) if note else "", self._tabs(back, counts),
+                 self._filter(back)]
+        if tasks.items:
+            parts.append('<ul class="tasks">' + "".join(self._task(t, back) for t in tasks.items) + "</ul>")
+        else:
+            parts.append('<p class="empty">Keine Aufgaben.</p>')
+        if tasks.pages > 1:
+            links = []
+            if page > 1:
+                links.append(f'<a href="{esc(self.page_url(back, page=page - 1))}">Zurück</a>')
+            links.append(f"<span>Seite {tasks.page} von {tasks.pages}</span>")
+            if page < tasks.pages:
+                links.append(f'<a href="{esc(self.page_url(back, page=page + 1))}">Weiter</a>')
+            parts.append('<nav class="pages row">' + "".join(links) + "</nav>")
+        return self._document(LIST_NAMES[liste], "".join(parts))
+
+    def error_page(self, message: str) -> bytes:
+        body = (f'<p class="flash error">{esc(message)}</p>'
+                f'<p><a href="{esc(self.url())}">Neu laden</a></p>')
+        return self._document("Fehler", body)
+
+    def _document(self, title: str, body: str) -> bytes:
+        head = "".join([
+            '<meta charset="utf-8">',
+            '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+            '<meta name="apple-mobile-web-app-capable" content="yes">',
+            '<meta name="mobile-web-app-capable" content="yes">',
+            '<meta name="apple-mobile-web-app-status-bar-style" content="default">',
+            '<meta name="apple-mobile-web-app-title" content="Merlin">',
+            f'<meta name="theme-color" content="{THEME}" media="(prefers-color-scheme: light)">',
+            f'<meta name="theme-color" content="{THEME_DARK}" media="(prefers-color-scheme: dark)">',
+            f"<title>{esc(title)} – Merlin</title>",
+            f'<link rel="manifest" href="{esc(self.url("manifest.webmanifest"))}">',
+            f'<link rel="apple-touch-icon" href="{esc(self.url("apple-touch-icon.png"))}">',
+            f'<link rel="icon" type="image/png" sizes="192x192" href="{esc(self.url("icon-192.png"))}">',
+            f"<style>{STYLE}</style>",
+        ])
+        return (f'<!doctype html><html lang="de"><head>{head}</head><body><main>{body}</main></body></html>'
+                ).encode()
+
+    def _back_fields(self, back: Back) -> str:
+        return (self._hidden("zurueck_liste", back.liste) + self._hidden("zurueck_bereich", back.area or "")
+                + self._hidden("zurueck_seite", back.page))
+
+    @staticmethod
+    def _hidden(name: str, value: object) -> str:
+        return f'<input type="hidden" name="{esc(name)}" value="{esc(value)}">'
+
+    def _add_form(self, back: Back) -> str:
+        choices = [("auto", "Automatisch")] + [(a, a.capitalize()) for a in self.areas]
+        radios = "".join(
+            f'<label><input type="radio" name="bereich" value="{esc(value)}"{" checked" if value == "auto" else ""}>'
+            f" {esc(label)}</label>" for value, label in choices)
+        return (f'<form class="add" method="post" action="{esc(self.url("neu"))}">{self._back_fields(back)}'
+                '<div class="row"><input type="text" name="titel" required maxlength="200" enterkeyhint="done" '
+                'autocomplete="off" placeholder="Neue Aufgabe für den Eingang" aria-label="Neue Aufgabe">'
+                '<button class="main" type="submit">Erfassen</button></div>'
+                f'<fieldset class="row areas"><legend>Bereich</legend>{radios}</fieldset></form>')
+
+    def _note(self, note: Note, back: Back) -> str:
+        out = f'<div class="flash{" error" if note.error else ""}" role="status"><p>{esc(note.text)}</p>'
+        if note.action:
+            a = note.action
+            out += (f'<form method="post" action="{esc(self.url(a.path))}">{self._back_fields(back)}'
+                    + "".join(self._hidden(k, v) for k, v in a.fields)
+                    + f'<button type="submit">{esc(a.label)}</button></form>')
+        return out + "</div>"
+
+    def _tabs(self, back: Back, counts: dict[str, int]) -> str:
+        links = []
+        for name in TABS:
+            current = ' aria-current="page"' if name == back.liste else ""
+            links.append(f'<a href="{esc(self.page_url(back, liste=name, page=1))}"{current}>'
+                         f'{esc(LIST_NAMES[name])} <span class="count">{counts[name]}</span></a>')
+        return '<nav class="tabs" aria-label="Listen">' + "".join(links) + "</nav>"
+
+    def _filter(self, back: Back) -> str:
+        links = []
+        for area, label in [(None, "Alle")] + [(a, a.capitalize()) for a in self.areas]:
+            current = ' aria-current="page"' if area == back.area else ""
+            links.append(f'<a href="{esc(self.page_url(back, area=area, page=1))}"{current}>{esc(label)}</a>')
+        return '<nav class="filter row" aria-label="Bereich">' + "".join(links) + "</nav>"
+
+    def _waited(self, since: str) -> str:
+        start = datetime.strptime(since, STAMP).replace(tzinfo=timezone.utc).date()
+        days = (self.clock().astimezone(timezone.utc).date() - start).days
+        return "seit heute" if days <= 0 else "seit 1 Tag" if days == 1 else f"seit {days} Tagen"
+
+    def _task(self, t: Task, back: Back) -> str:
+        meta = [esc(t.area)]
+        if t.list == "warten" and t.waiting_for:
+            meta.append(f"wartet auf {esc(t.waiting_for)} {self._waited(t.waiting_since)}"
+                        if t.waiting_since else f"wartet auf {esc(t.waiting_for)}")
+        if t.list == "erledigt" and t.closed:
+            meta.append(f"erledigt am {t.closed[8:10]}.{t.closed[5:7]}.{t.closed[:4]}")
+        out = (f'<li class="task"><p class="title">{esc(t.title)}</p>'
+               f'<p class="meta">{" · ".join(meta)}</p>')
+        if t.note:
+            out += f'<p class="note">{esc(t.note)}</p>'
+        move = self.url(f"aufgabe/{t.id}/liste")
+        buttons = []
+        if t.list != "erledigt":
+            buttons.append('<button class="main" type="submit" name="ziel" value="erledigt">Erledigt</button>')
+        for name in ("eingang", "naechste", "irgendwann", "verworfen"):
+            if name != t.list:
+                buttons.append(f'<button type="submit" name="ziel" value="{name}">{esc(MOVE_LABELS[name])}</button>')
+        area_action = esc(self.url(f"aufgabe/{t.id}/bereich"))
+        for area in self.areas:
+            if area != t.area:
+                buttons.append(f'<button type="submit" formaction="{area_action}" name="bereich" '
+                               f'value="{esc(area)}">→ {esc(area)}</button>')
+        out += (f'<form class="row actions" method="post" action="{esc(move)}">{self._back_fields(back)}'
+                + "".join(buttons) + "</form>")
+        if t.list != "warten":
+            out += (f'<form class="row wait" method="post" action="{esc(move)}">{self._back_fields(back)}'
+                    + self._hidden("ziel", "warten")
+                    + '<input type="text" name="person" maxlength="100" autocomplete="off" '
+                      'placeholder="Auf wen?" aria-label="Auf wen wird gewartet?">'
+                    + '<button type="submit">Warten auf</button></form>')
+        return out + "</li>"
+
+    # -- manifest and icons ------------------------------------------------------------------------------------
+
+    def manifest(self) -> bytes:
+        return json.dumps({
+            "name": "Merlins Schreibtisch",
+            "short_name": "Merlin",
+            "lang": "de",
+            "start_url": self.url(),
+            "scope": self.url(),
+            "display": "standalone",
+            "theme_color": THEME,
+            "background_color": THEME,
+            "icons": [{"src": self.url(name), "sizes": f"{size}x{size}", "type": "image/png", "purpose": "any"}
+                      for name, size in ICONS.items() if name != "apple-touch-icon.png"],
+        }, ensure_ascii=False).encode()
+
+
+STYLE = """
+:root{color-scheme:light dark;--bg:#f5f5f1;--fg:#1d1d1b;--muted:#66665f;--card:#fff;--line:#d6d6cf;
+--accent:#2f5d50;--accent-fg:#fff;--err:#a3271f;--ok:#e6efe9}
+@media (prefers-color-scheme: dark){:root{--bg:#121614;--fg:#ecece8;--muted:#a5a59e;--card:#1e2320;
+--line:#3a403c;--accent:#79bfa5;--accent-fg:#0d1f19;--err:#ff8a80;--ok:#1f2e27}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 -apple-system,system-ui,sans-serif}
+main{max-width:40rem;margin:0 auto;padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right))
+32px max(12px,env(safe-area-inset-left))}
+p{margin:0}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input[type=text]{flex:1 1 12rem;min-width:0;width:100%;min-height:44px;font:inherit;font-size:17px;padding:8px 10px;
+border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg)}
+button,.tabs a,.filter a,.pages a,.areas label{min-height:44px;min-width:44px;display:inline-flex;
+align-items:center;justify-content:center}
+button{font:inherit;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);
+color:var(--fg)}
+button.main{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
+fieldset{border:0;margin:8px 0 0;padding:0;min-width:0}
+legend{position:absolute;left:-9999px}
+.areas label{gap:6px;padding:0 8px}
+.flash{margin:12px 0;padding:10px 12px;border-radius:8px;background:var(--ok);overflow-wrap:anywhere}
+.flash.error{color:var(--err);border:1px solid var(--err);background:transparent}
+.flash form{margin-top:8px}
+.tabs{display:flex;gap:4px;overflow-x:auto;margin:16px 0 4px;border-bottom:1px solid var(--line)}
+.tabs a{white-space:nowrap;padding:0 10px;color:var(--fg);text-decoration:none;border-bottom:3px solid transparent}
+.tabs a[aria-current=page]{border-bottom-color:var(--accent);font-weight:600}
+.count{color:var(--muted);margin-left:4px}
+.filter a,.pages a{padding:0 10px;color:var(--accent)}
+.filter a[aria-current=page]{color:var(--fg);font-weight:600;text-decoration:none}
+.tasks{list-style:none;margin:8px 0;padding:0}
+.task{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin:0 0 10px}
+.title{font-weight:600;overflow-wrap:anywhere}
+.meta{color:var(--muted);font-size:14px;margin-top:2px;overflow-wrap:anywhere}
+.note{margin-top:6px;white-space:pre-wrap;overflow-wrap:anywhere}
+.actions,.wait{margin-top:10px}
+.empty{color:var(--muted);margin:16px 0}
+.pages{justify-content:space-between}
+""".replace("\n", "")
+
+
+# -- icons -------------------------------------------------------------------------------------------------------
+
+def _chunk(kind: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
+def png(width: int, height: int, rows: list[bytes]) -> bytes:
+    """An 8-bit RGB PNG from rows of width * 3 bytes."""
+    raw = b"".join(b"\x00" + row for row in rows)  # filter type 0 (none) for every row
+    return (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + _chunk(b"IDAT", zlib.compress(raw, 9)) + _chunk(b"IEND", b""))
+
+
+def _distance2(px: float, py: float, a: tuple[float, float], b: tuple[float, float]) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    t = max(0.0, min(1.0, ((px - a[0]) * dx + (py - a[1]) * dy) / (dx * dx + dy * dy)))
+    qx, qy = a[0] + t * dx - px, a[1] + t * dy - py
+    return qx * qx + qy * qy
+
+
+@lru_cache(maxsize=None)
+def icon(size: int) -> bytes:
+    """A white check mark on the theme colour, size x size pixels."""
+    background = bytes.fromhex(THEME[1:])
+    mark = b"\xff\xff\xff"
+    a, b, c = (0.27 * size, 0.52 * size), (0.43 * size, 0.68 * size), (0.74 * size, 0.34 * size)
+    width = 0.07 * size
+    top, bottom = int(c[1] - width) - 1, int(b[1] + width) + 1
+    left, right = int(a[0] - width) - 1, int(c[0] + width) + 1
+    rows = []
+    for y in range(size):
+        if not top <= y <= bottom:
+            rows.append(background * size)
+            continue
+        row = bytearray(background * size)
+        for x in range(max(0, left), min(size, right + 1)):
+            p = (x + 0.5, y + 0.5)
+            if min(_distance2(*p, a, b), _distance2(*p, b, c)) <= width * width:
+                row[3 * x:3 * x + 3] = mark
+        rows.append(bytes(row))
+    return png(size, size, rows)
+
+
+# -- HTTP --------------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Route:
+    method: str
+    page: str  # the name in the log
+    kind: str
+    arg: Any = None
+
+
+def route(rest: list[str]) -> Route | None:
+    """The route for the path segments after the token, or None."""
+    if rest == [""]:
+        return Route("GET", "eingang", "page", "eingang")
+    if len(rest) == 1 and rest[0] in TABS:
+        return Route("GET", rest[0], "page", rest[0])
+    if rest == ["manifest.webmanifest"]:
+        return Route("GET", "manifest", "manifest")
+    if len(rest) == 1 and rest[0] in ICONS:
+        return Route("GET", "icon", "icon", ICONS[rest[0]])
+    if rest == ["neu"]:
+        return Route("POST", "neu", "add")
+    if (len(rest) == 3 and rest[0] == "aufgabe" and rest[1].isascii() and rest[1].isdigit()
+            and len(rest[1]) <= 18 and rest[2] in ("liste", "bereich")):
+        return Route("POST", "verschieben" if rest[2] == "liste" else "bereich", rest[2], int(rest[1]))
+    return None
+
+
+class BadRequest(Exception):
+    pass
+
+
+def _fields(text: str) -> dict[str, str]:
+    """Form or query fields, each at most once."""
+    try:
+        parsed = urllib.parse.parse_qs(text, keep_blank_values=True, strict_parsing=False, encoding="utf-8",
+                                       errors="strict", max_num_fields=MAX_FIELDS)
+    except ValueError:
+        raise BadRequest() from None
+    if any(len(values) != 1 for values in parsed.values()):
+        raise BadRequest()
+    return {k: v[0] for k, v in parsed.items()}
+
+
+def make_handler(dashboard: Dashboard) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version, sys_version = "merlin-desk", ""
+        timeout = 10  # a slow client does not hold a thread forever
+
+        def version_string(self) -> str:
+            return self.server_version
+
+        def log_message(self, format: str, *args: Any) -> None:  # the default logs the path, which has the token
+            pass
+
+        def _send(self, status: int, body: bytes = b"", content_type: str | None = None,
+                  headers: tuple[tuple[str, str], ...] = ()) -> None:
+            self.send_response(status)
+            for name, value in SECURITY_HEADERS + headers:
+                self.send_header(name, value)
+            if content_type:
+                self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def _bare(self, status: int, headers: tuple[tuple[str, str], ...] = ()) -> None:
+            """Only the status: no body, and the connection is closed (an unread body is never taken for the next
+            request)."""
+            self.close_connection = True
+            self._send(status, headers=(("Connection", "close"),) + headers)
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            # Also used by the stdlib for malformed requests; its error page would echo parts of the request.
+            self._bare(code)
+            dashboard.log("-", code)
+
+        def _refuse(self, status: int, page: str = "-", headers: tuple[tuple[str, str], ...] = ()) -> None:
+            self._bare(status, headers)
+            dashboard.log(page, status)
+
+        def _handle(self) -> None:
+            path, _, query = self.path.partition("?")
+            segments = path.split("/")
+            if len(segments) < 2 or segments[0] != "" or not dashboard.token_matches(segments[1]):
+                return self._refuse(404)
+            if not dashboard.login_allowed(self.headers.get("Tailscale-User-Login")):
+                return self._refuse(403)
+            r = route(segments[2:])
+            if r is None:
+                return self._refuse(404)
+            if self.command not in ("GET", "POST"):
+                return self._refuse(405, r.page, (("Allow", "GET, POST"),))
+            if r.method != self.command:
+                return self._refuse(405, r.page, (("Allow", r.method),))
+            try:
+                if r.method == "GET":
+                    self._get(r, query)
+                else:
+                    self._post(r)
+            except BadRequest:
+                self._refuse(400, r.page)
+            except Exception as e:  # never a traceback or a message to the client
+                self._bare(500)
+                dashboard.log(r.page, 500, f" type={type(e).__name__}")
+
+        def _get(self, r: Route, query: str) -> None:
+            if r.kind == "manifest":
+                self._send(200, dashboard.manifest(), "application/manifest+json; charset=utf-8")
+                return dashboard.log(r.page, 200)
+            if r.kind == "icon":
+                self._send(200, icon(r.arg), "image/png")
+                return dashboard.log(r.page, 200)
+            q = _fields(query)
+            area = q.get("bereich") or None
+            page = q.get("seite", "1")
+            if (area is not None and area not in dashboard.areas) or not (
+                    page.isascii() and page.isdigit() and 1 <= int(page) <= MAX_PAGE):
+                return self._refuse(404, r.page)
+            note = dashboard.take_note(q.get("hinweis"))
+            try:
+                body, status = dashboard.render(r.arg, area, int(page), note), 200
+            except StoreError as e:
+                body, status = dashboard.error_page(str(e)), 503
+            self._send(status, body, HTML_TYPE)
+            dashboard.log(r.page, status)
+
+        def _post(self, r: Route) -> None:
+            if not dashboard.origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+                return self._refuse(403, r.page)
+            length = self.headers.get("Content-Length")
+            if length is None:
+                return self._refuse(411, r.page)
+            if not (length.isascii() and length.strip().isdigit()):
+                return self._refuse(400, r.page)
+            if int(length) > MAX_BODY:
+                return self._refuse(413, r.page)
+            body = self.rfile.read(int(length))
+            if len(body) < int(length):
+                return self._refuse(400, r.page)
+            media = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if media != "application/x-www-form-urlencoded":
+                return self._refuse(415, r.page)
+            try:
+                text = body.decode("ascii")
+            except UnicodeDecodeError:
+                raise BadRequest() from None
+            fields = _fields(text)
+            back = dashboard.back_from(fields)
+            try:
+                if r.kind == "add":
+                    note = dashboard.post_add(fields)
+                elif r.kind == "liste":
+                    note = dashboard.post_move(r.arg, fields)
+                else:
+                    note = dashboard.post_area(r.arg, fields)
+            except StoreError as e:
+                note = Note(str(e), error=True)
+            location = dashboard.page_url(back, hinweis=dashboard.put_note(note))
+            self._send(303, headers=(("Location", location),))
+            dashboard.log(r.page, 303)
+
+        do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _handle
+
+    return Handler
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:  # a client hanging up is no news
+        pass
+
+
+def listen(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
+    """Bind 127.0.0.1:<port>; the caller runs serve_forever(). The only socket code; tests do not run it."""
+    return Server((ADDRESS, port), make_handler(dashboard))

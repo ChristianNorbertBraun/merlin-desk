@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -41,6 +41,7 @@ AREA_REASON_NAMES = {"gesagt": "gesagt", "geschaetzt": "geschätzt", "standard":
 ORDERS = ("newest", "oldest")
 MAX_TITLE, MAX_NOTE, MAX_PERSON, MAX_PHRASE, MIN_PHRASE = 200, 2000, 100, 100, 3
 MAX_LIMIT, FIND_LIMIT = 50, 10
+STAMP = "%Y-%m-%dT%H:%M:%SZ"  # every timestamp in the store, UTC; strings in this format sort by time
 
 BUSY = "Der Speicher ist gerade belegt. Bitte gleich noch einmal."
 BROKEN = "Der Speicher hat einen Fehler gemeldet. Bitte den Betreiber fragen."
@@ -334,7 +335,23 @@ class Store:
     # -- helpers (called inside a transaction) -----------------------------------------------------------------
 
     def _now(self) -> str:
-        return self._clock().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return self._clock().astimezone(timezone.utc).strftime(STAMP)
+
+    def _closed_after(self, closed_days: int) -> str:
+        """The earliest `closed` stamp of the last `closed_days` days by the store's clock."""
+        if isinstance(closed_days, bool) or not isinstance(closed_days, int) or closed_days < 1:
+            raise StoreError("Die Zahl der Tage muss mindestens 1 sein.")
+        return (self._clock().astimezone(timezone.utc) - timedelta(days=closed_days)).strftime(STAMP)
+
+    def _since(self, since: str) -> str:
+        """A given `waiting_since`: a stamp in the store's format that does not lie after its clock."""
+        try:
+            parsed = datetime.strptime(since, STAMP).replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise StoreError("Ungültiges Datum.") from None
+        if parsed > self._clock().astimezone(timezone.utc):
+            raise StoreError("Ungültiges Datum.")
+        return parsed.strftime(STAMP)
 
     def _area(self, area: str) -> str:
         if area not in self.areas.names:
@@ -419,13 +436,19 @@ class Store:
             return area, "geschaetzt", None
         return self.areas.default, "standard", None
 
-    def move(self, task_id: int, to: str, *, person: str | None = None, source: str, force: bool = False) -> Task:
-        """Move a task to another list; `warten` needs the person waited on. A closed task (`erledigt`,
-        `verworfen`) that goes back into an open list while an open task is likely the same is refused with a
-        `DuplicateError` (nothing is written) unless `force`."""
+    def move(self, task_id: int, to: str, *, person: str | None = None, since: str | None = None, source: str,
+             force: bool = False) -> Task:
+        """Move a task to another list; `warten` needs the person waited on, and `since` (a stamp not after now)
+        keeps an earlier start of the wait, for an undo. A closed task (`erledigt`, `verworfen`) that goes back
+        into an open list while an open task is likely the same is refused with a `DuplicateError` (nothing is
+        written) unless `force`."""
         source = _source(source)
         if to not in LISTS:
             raise StoreError(f"Unbekannte Liste „{to}“.")
+        if since is not None:
+            if to != "warten":
+                raise StoreError("Ein Datum geht nur bei „Warten auf“.")
+            since = self._since(since)
         if to == "warten":
             person = _person(person)
         elif person is not None:
@@ -438,7 +461,7 @@ class Store:
                     and (dup := self._duplicate(c, task.title, skip=task_id)) is not None):
                 raise DuplicateError(task_id, dup)
             now = self._now()
-            waiting_for, waiting_since = (person, now) if to == "warten" else (None, None)
+            waiting_for, waiting_since = (person, since or now) if to == "warten" else (None, None)
             closed = now if to == "erledigt" else None
             c.execute("UPDATE tasks SET list = ?, waiting_for = ?, waiting_since = ?, closed = ?, moved = ? "
                       "WHERE id = ?", (to, waiting_for, waiting_since, closed, now, task_id))
@@ -505,11 +528,14 @@ class Store:
             return [Event(r["field"], r["old"], r["new"], r["at"], r["source"]) for r in rows]
 
     def list(self, list: str | None = None, area: str | None = None, page: int = 1, limit: int = 20,
-             order: str = "newest") -> Page:
+             order: str = "newest", closed_days: int | None = None) -> Page:
         """One list (any of the six) or all open lists, optionally one area, newest first (`erledigt` by the date
-        it was closed); `order="oldest"` reverses it."""
+        it was closed); `order="oldest"` reverses it. `closed_days` keeps only the tasks of `erledigt` closed in
+        that many last days."""
         if list is not None and list not in LISTS:
             raise StoreError(f"Unbekannte Liste „{list}“.")
+        if closed_days is not None and list != "erledigt":
+            raise StoreError("Die Tage gehen nur bei „Erledigt“.")
         if not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
             raise StoreError(f"Es gehen 1 bis {MAX_LIMIT} Aufgaben pro Seite.")
         if not isinstance(page, int) or page < 1:
@@ -522,6 +548,9 @@ class Store:
         if area is not None:
             where += " AND area = ?"
             params += (area,)
+        if closed_days is not None:
+            where += " AND closed >= ?"
+            params += (self._closed_after(closed_days),)
         order_by = _ORDER_BY[(order, list == "erledigt")]
         with self._read("list") as c:
             total = c.execute(f"SELECT COUNT(*) FROM tasks WHERE {where}", params).fetchone()[0]
@@ -529,12 +558,18 @@ class Store:
                              params + (limit, (page - 1) * limit))
             return Page(tuple(_task(r) for r in rows), total, page, limit)
 
-    def counts(self, area: str | None = None) -> dict[str, int]:
-        """The number of tasks in each of the six lists (0 for an empty one), optionally of one area."""
+    def counts(self, area: str | None = None, closed_days: int | None = None) -> dict[str, int]:
+        """The number of tasks in each of the six lists (0 for an empty one), optionally of one area.
+        `closed_days` counts in `erledigt` only the tasks closed in that many last days."""
         where, params = ("WHERE area = ?", (area,)) if area is not None else ("", ())
+        after = self._closed_after(closed_days) if closed_days is not None else None
         with self._read("counts") as c:
             rows = c.execute(f"SELECT list, COUNT(*) FROM tasks {where} GROUP BY list", params).fetchall()
-        found = {r[0]: r[1] for r in rows}
+            found = {r[0]: r[1] for r in rows}
+            if after is not None:
+                cond = "list = 'erledigt' AND closed >= ?" + (" AND area = ?" if area is not None else "")
+                found["erledigt"] = c.execute(f"SELECT COUNT(*) FROM tasks WHERE {cond}",
+                                              (after,) + params).fetchone()[0]
         return {name: found.get(name, 0) for name in LISTS}
 
     def find(self, text: str, limit: int = FIND_LIMIT) -> list[Task]:

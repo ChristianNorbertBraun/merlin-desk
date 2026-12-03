@@ -3,6 +3,7 @@
   python3 -m merlin_desk update [--check] [--yes] [--to vX.Y.Z] [--force]
                                                    install the newest release published by you on GitHub
   python3 -m merlin_desk serve                     the MCP endpoint for the chat agent (127.0.0.1, [server] port)
+                                                   and the dashboard for the owner (127.0.0.1, [dashboard] port)
   python3 -m merlin_desk config-check              can this code read the installed config?
   python3 -m merlin_desk version
 
@@ -23,9 +24,10 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 from datetime import datetime, timezone
 
-from . import bridge, config, updater
+from . import bridge, config, dashboard, updater
 from .store import LIST_NAMES, OPEN_LISTS, LISTS, DuplicateError, Event, Store, StoreError, Task
 from .version import __version__
 
@@ -39,32 +41,50 @@ def cmd_config_check(_: argparse.Namespace) -> int:
     update = config.load_update(paths.config)
     areas = config.load_areas(paths.config)
     server = config.load_server(paths.config)
+    desk = config.load_dashboard(paths.config, server)
     clients = ", ".join(paths.tokens(required=False)) or "none"
     print(f"config ok (updates {'on' if update else 'off'}, areas: {', '.join(areas.names)}, port {server.port}, "
           f"clients: {clients})")
+    print(f"dashboard port {desk.port}, login {'on' if desk.login else 'off'}, "
+          f"origin {desk.origin or 'from Host'}")
     return 0
 
 
 def cmd_serve(_: argparse.Namespace) -> int:
-    """Run the MCP endpoint until the service is stopped."""
+    """Run the MCP endpoint and the dashboard until the service is stopped."""
     paths = config.Paths.default()
     tokens = paths.tokens()
     server = config.load_server(paths.config)
+    desk = config.load_dashboard(paths.config, server)
     update = config.load_update(paths.config)
+    desk_token = paths.dashboard_token()
     with open_store() as store:
         try:
             httpd = bridge.listen(bridge.Bridge(store, tokens, update, paths.state), server.port)
         except OSError as e:
             print(f"cannot listen on {bridge.ADDRESS}:{server.port}: {type(e).__name__}", file=sys.stderr)
             return 1
+        try:
+            deskd = dashboard.listen(dashboard.Dashboard(store, desk_token, login=desk.login, origin=desk.origin,
+                                                         clock=now), desk.port)
+        except OSError as e:
+            httpd.server_close()
+            print(f"config error: [dashboard] port {desk.port} cannot be used on {dashboard.ADDRESS} "
+                  f"({type(e).__name__}, is it busy?)", file=sys.stderr)
+            return 1
         updater.mark_running(paths.state)
         print(f"merlin-desk {__version__} listening on {bridge.ADDRESS}:{server.port} "
-              f"(clients: {', '.join(tokens)})", flush=True)
+              f"(clients: {', '.join(tokens)}), dashboard on {dashboard.ADDRESS}:{desk.port}", flush=True)
+        desk_thread = threading.Thread(target=deskd.serve_forever, name="dashboard", daemon=True)
+        desk_thread.start()
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            deskd.shutdown()
+            desk_thread.join()
+            deskd.server_close()
             httpd.server_close()
     return 0
 
