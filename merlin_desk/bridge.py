@@ -1,4 +1,5 @@
 """The MCP endpoint for the chat agent: JSON-RPC over HTTP on 127.0.0.1, path /mcp, one bearer token per client.
+The same port and tokens serve the digests as plain text: GET /digest/morning, /evening, /weekly and /markdown.
 
 The bridge only checks requests and arguments and formats the answers; every task operation is a call of the store.
 Each request runs in its own thread of the HTTP server and all of them share one `Store`, which is safe for that.
@@ -14,9 +15,10 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from datetime import datetime
 from typing import Any, Callable, TextIO
 
-from . import updater
+from . import digest, updater
 from .config import UpdateConfig
 from .store import (AREA_REASON_NAMES, LIST_NAMES, LISTS, OPEN_LISTS, DuplicateError, Page, Store, StoreError,
                     Task)
@@ -24,6 +26,7 @@ from .version import __version__
 
 ADDRESS = "127.0.0.1"
 PATH = "/mcp"
+DIGEST_PATH = "/digest/"
 MAX_BODY = 100_000
 MAX_BATCH = 10
 MAX_TEXT = 48_000
@@ -168,8 +171,9 @@ class Bridge:
     """JSON-RPC and the tools. Holds no state per request; one instance serves every thread."""
 
     def __init__(self, store: Store, tokens: dict[str, str], update: UpdateConfig | None, state: Path,
-                 out: TextIO | None = None):
+                 out: TextIO | None = None, *, clock: Callable[[], datetime]):
         self.store = store
+        self.digests = digest.Digests(store, clock)
         self.tokens = dict(tokens)
         self.update = update
         self.state = Path(state)
@@ -492,12 +496,13 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # the default logs the request line and address
             pass
 
-        def _send(self, status: int, body: bytes | None, headers: tuple[tuple[str, str], ...] = ()) -> None:
+        def _send(self, status: int, body: bytes | None, headers: tuple[tuple[str, str], ...] = (),
+                  content_type: str = "application/json; charset=utf-8") -> None:
             self.send_response(status)
             for name, value in headers:
                 self.send_header(name, value)
             if body is not None:
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body or b"")))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -542,10 +547,36 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
             bridge.log(f"mcp client={client} calls={','.join(names) or '-'} status={status} in={len(body)} "
                        f"out={len(answer or b'')}")
 
+        def do_GET(self) -> None:
+            """A digest as plain text; the same checks in the same order as POST."""
+            if _host(self.headers.get("Host")) not in LOOPBACK_HOSTS:
+                return self._refuse(403, "Nicht erlaubt.")
+            if self.headers.get("Origin") is not None:
+                return self._refuse(403, "Anfragen aus dem Browser sind nicht erlaubt.")
+            path = self.path.split("?", 1)[0]
+            if path == PATH:
+                return self._not_allowed()
+            kind = path[len(DIGEST_PATH):] if path.startswith(DIGEST_PATH) else ""
+            if kind not in digest.KINDS:
+                return self._refuse(404, "Nicht gefunden.")
+            client = bridge.client_for(self.headers.get("Authorization"))
+            if client is None:
+                return self._refuse(401, "Nicht angemeldet.", headers=(("WWW-Authenticate", "Bearer"),))
+            try:
+                status, text = 200, bridge.digests.build(kind)
+            except StoreError as e:  # BUSY or BROKEN: German, never internals
+                status, text = 503, str(e)
+            except Exception as e:  # never a traceback or a message to the client
+                bridge.log(f"mcp error client={client} digest={kind} type={type(e).__name__}")
+                status, text = 500, INTERNAL
+            body = text.encode("utf-8")
+            self._send(status, body, content_type="text/plain; charset=utf-8")
+            bridge.log(f"mcp client={client} digest={kind} status={status} out={len(body)}")
+
         def _not_allowed(self) -> None:
             self._refuse(405, "Nur POST ist erlaubt.", headers=(("Allow", "POST"),))
 
-        do_GET = do_PUT = do_DELETE = do_PATCH = _not_allowed
+        do_PUT = do_DELETE = do_PATCH = _not_allowed
 
     return Handler
 

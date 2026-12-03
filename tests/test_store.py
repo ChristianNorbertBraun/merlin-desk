@@ -533,6 +533,44 @@ class FindAndListTests(StoreTestCase):
                          "2026-12-05T08:00:00Z")
 
 
+    def test_waiting_order_is_by_the_start_of_the_wait(self):
+        early = self.add("Angebot", list="naechste")  # created first, waits from day 5 on
+        self.clock.tick(days=1)
+        middle = self.add("Unterlagen", list="warten", person="Frau Kern")  # created and waiting since day 1
+        self.clock.tick(days=1)
+        late = self.add("Rechnung", list="warten", person="Herr Ost")  # created last, waiting since day 0
+        self.clock.tick(days=3)
+        self.s.move(early.id, "warten", person="Firma", source="cli")
+        self.s.move(late.id, "naechste", source="cli")
+        self.s.move(late.id, "warten", person="Herr Ost", since="2026-12-02T08:00:00Z", source="cli")
+        by_wait = self.s.list(list="warten", order="waiting")
+        self.assertEqual([t.id for t in by_wait.items], [late.id, middle.id, early.id])
+        self.assertEqual(by_wait.total, 3)
+        self.assertEqual([t.id for t in self.s.list(list="warten", order="oldest").items],
+                         [early.id, middle.id, late.id])
+        self.assertEqual([t.id for t in self.s.list(list="warten", order="waiting", limit=1, page=2).items],
+                         [middle.id])
+        for name in (None, "eingang", "naechste", "erledigt"):
+            with self.subTest(list=name), self.assertRaisesRegex(StoreError, "nur bei „Warten auf“"):
+                self.s.list(list=name, order="waiting")
+
+    def test_area_counts(self):
+        self.assertEqual(self.s.area_counts("naechste"), {})
+        self.add("Brille abholen", list="naechste")
+        self.add("Mama anrufen", list="naechste")
+        self.add("Angebot schreiben", list="naechste", area="beruflich", area_reason="gesagt")
+        self.add("Paket", area="beruflich", area_reason="gesagt")
+        self.add("Vereinsbeitrag", list="naechste", area="beruflich", area_reason="gesagt")
+        self.assertEqual(self.s.area_counts("naechste"), {"privat": 2, "beruflich": 2})
+        self.assertEqual(self.s.area_counts("eingang"), {"beruflich": 1})
+        self.s.close()
+        reopened = self.open(areas=AreaConfig(("privat",), "privat"))
+        self.assertEqual(reopened.area_counts("naechste"), {"privat": 2, "beruflich": 2})
+        for name in ("morgen", None):
+            with self.subTest(list=name), self.assertRaises(StoreError):
+                reopened.area_counts(name)
+
+
 class ThreadTests(StoreTestCase):
     def test_a_store_can_be_used_from_another_thread(self):
         results = []

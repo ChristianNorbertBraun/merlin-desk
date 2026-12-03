@@ -3,6 +3,7 @@
   python3 -m merlin_desk update [--check] [--yes] [--to vX.Y.Z] [--force]
                                                    install the newest release published by you on GitHub
   python3 -m merlin_desk serve                     the MCP endpoint for the chat agent (127.0.0.1, [server] port)
+                                                   with the digests (GET /digest/morning|evening|weekly|markdown)
                                                    and the dashboard for the owner (127.0.0.1, [dashboard] port)
   python3 -m merlin_desk config-check              can this code read the installed config?
   python3 -m merlin_desk version
@@ -60,7 +61,8 @@ def cmd_serve(_: argparse.Namespace) -> int:
     desk_token = paths.dashboard_token()
     with open_store() as store:
         try:
-            httpd = bridge.listen(bridge.Bridge(store, tokens, update, paths.state), server.port)
+            mcp = bridge.Bridge(store, tokens, update, paths.state, clock=lambda: datetime.now().astimezone())
+            httpd = bridge.listen(mcp, server.port)
         except OSError as e:
             print(f"cannot listen on {bridge.ADDRESS}:{server.port}: {type(e).__name__}", file=sys.stderr)
             return 1
