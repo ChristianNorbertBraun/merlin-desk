@@ -491,6 +491,9 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
         protocol_version = "HTTP/1.1"
         server_version = "merlin-desk"
         sys_version = ""
+
+        def version_string(self) -> str:  # the default adds " <sys_version>": a trailing space that HTTP
+            return self.server_version   # clients such as h11 (used by Hermes) refuse as an illegal header value
         timeout = 10  # a slow client does not hold a thread forever
 
         def log_message(self, format: str, *args: Any) -> None:  # the default logs the request line and address
