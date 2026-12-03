@@ -403,8 +403,8 @@ p{margin:0}
 button{font:inherit;color:inherit}
 form{margin:0}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-.head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:12px}
-h1{margin:0;font-size:28px;line-height:32px;font-weight:500;letter-spacing:0;overflow-wrap:anywhere}
+.head{display:flex;flex-direction:column;align-items:flex-start;gap:12px}
+h1{margin:0;font-size:28px;line-height:32px;font-weight:500;letter-spacing:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 h1 .n{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:8px}
 .seg{display:inline-flex;gap:4px;padding:4px;border-radius:10px;background:var(--accent-soft)}
 .seg a{min-height:32px;padding:0 12px;display:inline-flex;align-items:center;border-radius:8px;

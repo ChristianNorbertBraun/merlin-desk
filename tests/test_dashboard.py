@@ -805,6 +805,19 @@ class LayoutTests(DashboardTestCase):
         self.assertEqual(len(self.parse(pages[-2]).find("div", "flash")), 1)
 
 
+class HeaderCssTests(DashboardTestCase):
+    def test_the_area_filter_keeps_its_place_on_every_list(self):
+        # Seen on an iPhone: with a short list name the filter sat next to the title, with a long one it wrapped
+        # below, so it jumped when switching lists. The title is one line and the filter always its own row.
+        style = re.search(r"<style>(.*)</style>", self.get().body.decode(), re.S).group(1)
+        head = re.search(r"\.head\{([^}]*)\}", style).group(1)
+        h1 = re.search(r"(?<![\w.-])h1\{([^}]*)\}", style).group(1)
+        self.assertIn("flex-direction:column", head)
+        self.assertNotIn("flex-wrap", head)
+        self.assertIn("white-space:nowrap", h1)
+        self.assertIn("text-overflow:ellipsis", h1)
+
+
 class LogTests(DashboardTestCase):
     def test_the_log_has_no_token_task_text_login_or_origin(self):
         self.make(login=LOGIN, origin=PHONE)
