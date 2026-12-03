@@ -665,7 +665,7 @@ class AppTests(DashboardTestCase):
         self.assertIn("prefers-color-scheme: dark", style)
         self.assertIn("position:fixed", rules[".dock"])
         self.assertIn("safe-area-inset-bottom", rules[".dock"])
-        self.assertRegex(rules["main"], r"padding:[^;]* 200px")
+        self.assertRegex(rules[".panel"], r"padding:[^;]* 200px")  # the last task is never under the bar
         self.assertIn("grid-template-columns:44px 1fr 44px", rules[".task"])
         self.assertIn("grid-column:2/4", rules["details[open]"])
 
@@ -968,6 +968,11 @@ class MotionTests(DashboardTestCase):
         self.assertNotIn("scroll-behavior:smooth", style)
         self.assertIn("scroll-snap-align:start", rules[".panel"])
         self.assertIn("flex:0 0 100%", rules[".panel"])
+        # a swipe works anywhere below the entries: the pager reaches the bottom edge, every panel fills it, and
+        # the room for the capture bar is inside the panels (not under the pager, where nothing could be swiped)
+        self.assertIn("align-items:stretch", rules[".pager"])
+        self.assertIn("min-height:calc(100dvh", rules[".pager"])
+        self.assertRegex(rules[".panel"], r"padding:16px 16px 200px")
         self.assertIn("position:sticky", rules[".lists"])
         self.assertIn("@view-transition{navigation:auto}", style)
         self.assertIn("view-transition-name:dock", rules[".dock"])
@@ -980,6 +985,12 @@ class MotionTests(DashboardTestCase):
         self.assertNotIn("view-transition", reduced)  # older Safari drops a selector list with unknown pseudos
         self.assertIn("::view-transition-group(*)", transitions)
         self.assertIn("background:var(--text)", rules[".lists a.here"])
+        # the chip row follows the swipe, so the chip of the rightmost list is on screen when its panel is
+        supports = style[style.index("@supports (animation-timeline:scroll())"):]
+        self.assertIn(".track{animation:track linear both;animation-timeline:--pager}", supports)
+        self.assertIn(".lists{overflow:hidden;container-type:inline-size}", supports)
+        self.assertIn("@keyframes track{to{transform:translateX(min(0px,calc(100cqw - 100%)))}}", style)
+        self.assertIn("width:max-content", rules[".track"])
         easings = set(re.findall(r"cubic-bezier\([^)]*\)", style))
         self.assertEqual(easings, {"cubic-bezier(.22,1,.36,1)"})  # one easing for all motion
         for name in ("ease-in", "ease-out", "ease-in-out", "transition:all", "animate-pulse"):
