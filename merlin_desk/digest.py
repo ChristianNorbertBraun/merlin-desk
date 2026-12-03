@@ -9,11 +9,16 @@ No digest contains a link: this module never sees the dashboard token or any URL
 """
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable
 
+from .calendar import when
+from .google import GoogleError
 from .store import LIST_NAMES, MAX_LIMIT, OPEN_LISTS, STAMP, Store, Task
+
+CALENDAR_BUDGET = 8  # seconds
 
 KINDS = ("morning", "evening", "weekly", "markdown")
 
@@ -85,9 +90,10 @@ def md(text: str) -> str:
 
 
 class Digests:
-    def __init__(self, store: Store, clock: Callable[[], datetime]):
+    def __init__(self, store: Store, clock: Callable[[], datetime], calendar=None):
         self.store = store
         self.clock = clock
+        self.calendar = calendar  # merlin_desk.calendar.Calendar or None: today's events in the morning
 
     def build(self, kind: str) -> str:
         if kind not in KINDS:
@@ -121,18 +127,42 @@ class Digests:
     def morning(self) -> str:
         head = [f"Guten Morgen! Heute ist {WEEKDAYS[self.clock().weekday()]}."]
         sections = []
+        today = self._today()
+        if today is not None:
+            sections.append(today)
         for area in self._areas("naechste"):
             page = self.store.list("naechste", area=area, order="oldest", limit=MAX_LIMIT)
             if page.total:
                 sections.append(Section(("", f"{area[:1].upper()}{area[1:]}:"),
                                         tuple(self._line(t, area=False) for t in page.items), page.total))
-        if sections:
-            head += ["", "Deine nächsten Schritte:"]
+        at = 1 if today is not None else 0  # the calendar first, then the next actions
+        if len(sections) > at:
+            sections.insert(at, Section(("", "Deine nächsten Schritte:"), (), 0))
         else:
-            head += ["", "Keine nächsten Schritte – ein guter Moment, den Eingang zu sortieren."]
+            sections.append(Section(("", "Keine nächsten Schritte – ein guter Moment, den Eingang zu sortieren."),
+                                    (), 0))
         counts = self.store.counts()
         tail = ["", f"Eingang: {counts['eingang']} zu sortieren · Warten auf: {counts['warten']}"]
         return fit(head, sections, tail)
+
+    def _today(self) -> Section | None:
+        """Today's events from Merlin's and the owner's calendars, or None without a calendar. The calendar gets
+        CALENDAR_BUDGET seconds, so the digest script (which waits 20) still gets the tasks when Google hangs."""
+        if self.calendar is None:
+            return None
+        day = self.calendar.clock().date()
+        try:
+            listing = self.calendar.events(day, day, deadline=self.calendar.google.clock() + CALENDAR_BUDGET)
+        except GoogleError as e:
+            return Section(("", "Kalender:"), (f"• {e}",), 1)
+        except Exception as e:  # the tasks must still come; only the error's type goes to the log
+            print(f"calendar error type={type(e).__name__}", file=sys.stderr, flush=True)
+            return Section(("", "Kalender:"), ("• gerade nicht lesbar",), 1)
+        notes = tuple(f"• {n}" for n in listing.notes())
+        if not listing.events:
+            return Section(("", "Heute keine Termine."), notes, len(notes))
+        lines = tuple(f"• {when(e, day)} {e.title}" + (" (Merlin)" if e.own else "") for e in listing.events)
+        return Section(("", "Heute im Kalender:"), lines + notes, len(lines) + len(notes))
 
     def evening(self) -> str:
         page = self.store.list("naechste", order="oldest", limit=MAX_LIMIT)

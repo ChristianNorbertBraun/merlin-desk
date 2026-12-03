@@ -24,8 +24,13 @@ config.toml:
     names = ["privat", "beruflich"]  # every task has exactly one of these (these are the defaults)
     default = "privat"               # the area of a task when nothing else decides (default: the first name)
 
+    [calendar]
+    read = ["primary"]               # the owner's calendars Merlin may read (default: his main calendar)
+    timezone = "Europe/Berlin"       # for events without a time zone and for "today"
+
 Credentials, one file each (mode 600): token-<client> (the bearer token of a chat client), dashboard-token (the
-secret path of the dashboard, made on its first start).
+secret path of the dashboard, made on its first start), google-client.json (the OAuth client, a "Desktop app") and
+google-token (the refresh token, written by `google-login`).
 """
 from __future__ import annotations
 
@@ -227,6 +232,33 @@ def load_areas(path: Path) -> AreaConfig:
         raise ConfigError("[areas] default must be one of the names")
     return AreaConfig(tuple(names), default)
 
+
+
+@dataclass(frozen=True)
+class CalendarConfig:
+    read: tuple[str, ...] = ("primary",)  # the owner's calendars Merlin may read ("primary" = his main calendar)
+    timezone: str = "Europe/Berlin"
+
+
+CALENDAR_ID_RE = re.compile(r"[A-Za-z0-9._@#+-]{1,200}")
+
+
+def load_calendar(path: Path) -> CalendarConfig:
+    """The [calendar] section; the defaults without it. Whether the calendar is on depends on the sign-in files
+    (google-client.json, google-token), not on this section."""
+    section = _table(_load(path), "calendar")
+    if section is None:
+        return CalendarConfig()
+    read = section.get("read", list(CalendarConfig.read))
+    if not isinstance(read, list) or not all(isinstance(c, str) and CALENDAR_ID_RE.fullmatch(c) for c in read):
+        raise ConfigError("[calendar] read must be a list of calendar ids, for example [\"primary\"]")
+    tz = section.get("timezone", CalendarConfig.timezone)
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(tz)
+    except Exception:
+        raise ConfigError("[calendar] timezone must be a time zone name like Europe/Berlin") from None
+    return CalendarConfig(tuple(read), tz)
 
 def load_token(path: Path) -> str:
     try:

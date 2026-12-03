@@ -77,7 +77,7 @@ the port and the clients it found.
 differ from the MCP port, and a busy port stops the service with a config error). One page per list (Eingang,
 Nächste Schritte, Warten auf, Irgendwann/Vielleicht, and Erledigt of the last 30 days) with counts, a filter by area,
 a capture bar at the bottom edge that captures into Eingang (the area rules decide unless the owner picks an area),
-and per task a round tick that marks it done plus a "⋯" menu to move it, wait on someone or switch its area. A likely duplicate is shown as "schon da: …"
+and per task a round tick that marks it done plus a "⋯" menu to move it, wait on someone, switch its area or edit its title and description (addresses in a description become links that open in a new tab without a referrer). A likely duplicate is shown as "schon da: …"
 with a button to add it anyway. After a task is ticked off or dropped (Verwerfen) the page offers "Rückgängig" for
 15 minutes, which puts it back where it was (in Warten auf with the same person and date). Nothing is deleted.
 
@@ -154,6 +154,23 @@ python3 -m merlin_desk rules | rule-add <phrase> <area> | rule-remove <id>
 
 Lists: `eingang`, `naechste`, `warten`, `irgendwann`, `erledigt`, `verworfen`. Areas come from `[areas]` in
 `config.toml` (see `examples/config.toml`).
+
+## Calendar
+
+Merlin reads the owner's Google calendar and puts appointments with a fixed day or time into a calendar of its own,
+"Merlin", which the owner shows next to his own. It never adds guests or sends invitations, and it can only change
+or cancel events in its own calendar.
+
+- Scopes: `calendar.app.created` (the "Merlin" calendar and its events only) and `calendar.events.readonly`.
+- Tools: `termin_anlegen` (title, date, optional time, duration, note), `termine` (a range of days, both
+  calendars), `termin_absagen` (Merlin's calendar only). The morning digest lists today's events.
+- Set up once: in a Google Cloud project of the owner's account enable the Google Calendar API, set the OAuth
+  consent screen to "In production" (else the sign-in expires after 7 days), create an OAuth client of type
+  "Desktop app" and download its JSON. Then, as the service user:
+  `python3 -m merlin_desk google-login --client client_secret.json` and open the printed address; paste the address
+  the browser lands on (`http://127.0.0.1:8775/?...`, it does not load). `python3 -m merlin_desk calendar-check`
+  confirms access. Restart the service.
+- `[calendar] read = ["primary"]` names the calendars Merlin may read; `timezone` defaults to Europe/Berlin.
 
 ## Tests
 
