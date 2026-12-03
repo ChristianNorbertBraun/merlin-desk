@@ -24,7 +24,6 @@ Tasks (German output, for the owner; source "cli"):
 from __future__ import annotations
 
 import argparse
-import os
 import secrets
 import sys
 import threading
@@ -78,10 +77,7 @@ def cmd_google_login(a: argparse.Namespace) -> int:
     client_file = paths.conf / google.CLIENT_FILE
     if a.client:
         google.load_client(Path(a.client))  # refuse a wrong file before copying it
-        fd = os.open(client_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(Path(a.client).read_bytes())
-        os.chmod(client_file, 0o600)
+        google.write_secret(client_file, Path(a.client).read_bytes())
     client = google.load_client(client_file)
     g = google.Google(client, paths.conf / google.TOKEN_FILE)
     verifier, challenge = google.pkce()
@@ -90,7 +86,11 @@ def cmd_google_login(a: argparse.Namespace) -> int:
     print(google.auth_url(client, REDIRECT, state, challenge))
     print("\n2. Der Browser landet danach auf einer Seite, die nicht lädt (http://127.0.0.1:8775/...).")
     print("   Kopiere die ganze Adresse aus der Adresszeile und füge sie hier ein.\n")
-    pasted = input("Adresse: ")
+    try:
+        pasted = input("Adresse: ")
+    except (EOFError, KeyboardInterrupt):
+        print("\nAbgebrochen.", file=sys.stderr)
+        return 1
     g.exchange(google.code_from(pasted, state), REDIRECT, verifier)
     cal = make_calendar(paths)
     cal.own_id()
@@ -105,10 +105,12 @@ def cmd_calendar_check(_: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
     today = cal.clock().date()
-    events = cal.events(today, today + timedelta(days=6))
-    own = sum(1 for e in events if e.own)
-    print(f"Kalender ok: {len(events)} Termine in den nächsten 7 Tagen ({own} davon in Merlins Kalender).")
-    return 0
+    listing = cal.events(today, today + timedelta(days=6))
+    own = sum(1 for e in listing.events if e.own)
+    print(f"Kalender ok: {len(listing.events)} Termine in den nächsten 7 Tagen ({own} davon in Merlins Kalender).")
+    for note in listing.notes():
+        print(note)
+    return 1 if listing.unreadable else 0
 
 
 def cmd_serve(_: argparse.Namespace) -> int:
