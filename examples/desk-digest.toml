@@ -1,0 +1,10 @@
+# Config of the digest script (examples/desk-digest.py), at ~/.config/merlin-desk/digest.toml, mode 600.
+
+# The MCP endpoint of merlin-desk: http on a loopback address with the [server] port, no path.
+url = "http://127.0.0.1:8773"
+
+# A client token, the content of one of the token-<client> files (for example token-digest).
+token = "paste-the-token-here"
+
+# Only for desk-markdown.py: where the read-only Markdown copy of the lists is written.
+markdown_path = "~/notes/Aufgaben.md"

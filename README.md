@@ -51,6 +51,7 @@ umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/.co
 ```
 
 Requests need a loopback `Host`, no `Origin` header (browsers are refused), at most 100 kB and at most 10 per batch.
+The same port and tokens also serve the digests (`GET /digest/<kind>`, see below).
 The log (stdout, the journal) has one line per request with the client, the tool and the sizes, never task text.
 
 Tools (German, the agent reports back the lines they return):
@@ -103,6 +104,38 @@ origin = "https://merlin.example.ts.net:8444" # the address in the phone's addre
 
 Set `origin`: a change (a POST) is accepted only from that origin, and the proxy may pass another `Host` to the
 service. Without it a POST is accepted only when its `Origin` matches the `Host` header.
+
+## Digests
+
+Short German texts, built from the store with no model involved, as plain text (`text/plain; charset=utf-8`) on the
+MCP port for any client token (without one: 401):
+
+| Route | What it says |
+|---|---|
+| `GET /digest/morning` | greeting with the weekday, Nächste Schritte grouped by area, then "Eingang: N zu sortieren · Warten auf: N" |
+| `GET /digest/evening` | the open Nächste Schritte (count and list) and "Was beschäftigt dich, was steht morgen an?" |
+| `GET /digest/weekly` | Wochenrückblick: Eingang oldest first (10), Warten auf longest first with the days, Irgendwann/Vielleicht (count and the 3 oldest), done in the last 7 days |
+| `GET /digest/markdown` | a read-only Markdown copy of all open lists and Erledigt of the last 30 days |
+
+The three messages stay below 3800 UTF-16 units (`MESSAGE_LIMIT` in `merlin_desk/digest.py`): a Telegram message
+holds 4096, and Hermes cron puts a header with the job name and a footer around a script's output. Long lists end
+with "+N weitere". The Markdown copy is a file, not a message, and is complete. No digest contains a link.
+
+`examples/desk-digest.py` fetches one digest for a Hermes cron job (`--script`, `--no-agent`); standard library
+only. It takes the kind from its own file name, so install it four times. Hermes runs `--script` files only from
+`~/.hermes/scripts/` and refuses links that point out of it, so copy the file, do not symlink it:
+
+```sh
+for kind in morning evening weekly markdown; do
+  install -m 700 examples/desk-digest.py ~/.hermes/scripts/desk-$kind.py
+done
+```
+
+Its config is `~/.config/merlin-desk/digest.toml` (mode 600, see `examples/desk-digest.toml`): `url` (the MCP
+endpoint, http on a loopback address with the port), `token` (a client token, for example the content of
+`token-digest`) and, for `desk-markdown.py`, `markdown_path`. The script prints the digest; `desk-markdown.py`
+writes the file atomically and prints nothing. On any error it prints one German line and exits 1. On Sunday
+evening the weekly digest runs instead of the evening one; that is a schedule on the Hermes side.
 
 ## Command line
 

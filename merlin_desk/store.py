@@ -38,7 +38,7 @@ LIST_NAMES = {
 SOURCES = ("chat", "dashboard", "cli")
 AREA_REASONS = ("gesagt", "regel", "geschaetzt", "standard")
 AREA_REASON_NAMES = {"gesagt": "gesagt", "geschaetzt": "geschätzt", "standard": "Standard", "regel": "Regel"}
-ORDERS = ("newest", "oldest")
+ORDERS = ("newest", "oldest", "waiting")
 MAX_TITLE, MAX_NOTE, MAX_PERSON, MAX_PHRASE, MIN_PHRASE = 200, 2000, 100, 100, 3
 MAX_LIMIT, FIND_LIMIT = 50, 10
 STAMP = "%Y-%m-%dT%H:%M:%SZ"  # every timestamp in the store, UTC; strings in this format sort by time
@@ -168,6 +168,7 @@ _ORDER_BY = {
     ("oldest", False): "created ASC, id ASC",
     ("newest", True): "closed DESC, id DESC",
     ("oldest", True): "closed ASC, id ASC",
+    ("waiting", False): "waiting_since ASC, id ASC",
 }
 
 
@@ -530,8 +531,8 @@ class Store:
     def list(self, list: str | None = None, area: str | None = None, page: int = 1, limit: int = 20,
              order: str = "newest", closed_days: int | None = None) -> Page:
         """One list (any of the six) or all open lists, optionally one area, newest first (`erledigt` by the date
-        it was closed); `order="oldest"` reverses it. `closed_days` keeps only the tasks of `erledigt` closed in
-        that many last days."""
+        it was closed); `order="oldest"` reverses it, and `order="waiting"` (only for `warten`) puts the longest
+        wait first. `closed_days` keeps only the tasks of `erledigt` closed in that many last days."""
         if list is not None and list not in LISTS:
             raise StoreError(f"Unbekannte Liste „{list}“.")
         if closed_days is not None and list != "erledigt":
@@ -542,6 +543,8 @@ class Store:
             raise StoreError("Die Seite beginnt bei 1.")
         if order not in ORDERS:
             raise StoreError("Unbekannte Reihenfolge.")
+        if order == "waiting" and list != "warten":
+            raise StoreError("Diese Reihenfolge geht nur bei „Warten auf“.")
         lists = (list,) if list is not None else OPEN_LISTS
         where = f"list IN ({', '.join('?' * len(lists))})"
         params: tuple = lists
@@ -571,6 +574,15 @@ class Store:
                 found["erledigt"] = c.execute(f"SELECT COUNT(*) FROM tasks WHERE {cond}",
                                               (after,) + params).fetchone()[0]
         return {name: found.get(name, 0) for name in LISTS}
+
+    def area_counts(self, list: str) -> dict[str, int]:
+        """The number of tasks per area in one list, for every area that occurs there, also areas that are no
+        longer in the config."""
+        if list not in LISTS:
+            raise StoreError(f"Unbekannte Liste „{list}“.")
+        with self._read("area_counts") as c:
+            rows = c.execute("SELECT area, COUNT(*) FROM tasks WHERE list = ? GROUP BY area", (list,)).fetchall()
+        return {r[0]: r[1] for r in rows}
 
     def find(self, text: str, limit: int = FIND_LIMIT) -> list[Task]:
         """Open tasks like the text, best first."""

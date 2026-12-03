@@ -11,10 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from merlin_desk import bridge, updater
+from merlin_desk import bridge, digest, updater
 from merlin_desk.bridge import DATA_NOTICE, Bridge
 from merlin_desk.config import AreaConfig, UpdateConfig
-from merlin_desk.store import Store
+from merlin_desk.digest import Digests
+from merlin_desk.store import BUSY, Store, StoreError
 
 from fakehttp import FakeConnection, Response
 
@@ -38,7 +39,8 @@ class BridgeTestCase(unittest.TestCase):
         self.store = Store.open(self.dir / "state", AreaConfig(), lambda: NOW)
         self.addCleanup(self.store.close)
         self.log = io.StringIO()
-        self.bridge = Bridge(self.store, {"merlin": TOKEN, "other": OTHER}, None, self.dir / "state", out=self.log)
+        self.bridge = Bridge(self.store, {"merlin": TOKEN, "other": OTHER}, None, self.dir / "state",
+                             out=self.log, clock=lambda: NOW)
         self.handler = bridge.make_handler(self.bridge)
 
     def http(self, body=b"", method="POST", path="/mcp", headers=None, token=TOKEN, length=True) -> Response:
@@ -389,6 +391,84 @@ class ToolTests(BridgeTestCase):
         self.assertEqual((r.status, r.json()["error"]["message"]), (500, bridge.INTERNAL))
         self.assertNotIn("secret", self.log.getvalue())
 
+
+class DigestTests(BridgeTestCase):
+    def get(self, kind, **kw):
+        kw.setdefault("method", "GET")
+        return self.http(path=f"/digest/{kind}", length=False, **kw)
+
+    def fill(self):
+        for title, kw in (("Brille abholen", {"liste": "naechste"}), ("Paket", {}),
+                          ("Unterlagen", {"liste": "warten", "warten_auf": "Frau Kern"}),
+                          ("Segeln", {"liste": "irgendwann"})):
+            self.ok("aufgaben_anlegen", aufgaben=[self.item(title, **kw)])
+
+    def test_every_kind_for_every_client(self):
+        self.fill()
+        digests = Digests(self.store, lambda: NOW)
+        for kind in digest.KINDS:
+            for token in (TOKEN, OTHER):
+                with self.subTest(kind=kind, token=token[0]):
+                    r = self.get(kind, token=token)
+                    self.assertEqual(r.status, 200, r.body)
+                    self.assertEqual(r.headers["content-type"], "text/plain; charset=utf-8")
+                    self.assertEqual(r.headers["cache-control"], "no-store")
+                    self.assertEqual(int(r.headers["content-length"]), len(r.body))
+                    self.assertEqual(r.body.decode("utf-8"), digests.build(kind))
+        self.assertIn("Heute ist Mittwoch.", self.get("morning").body.decode())
+        self.assertIn("Unterlagen", self.get("weekly").body.decode())
+
+    def test_refusals(self):
+        for token in (None, "wrong", TOKEN + "x", ""):
+            with self.subTest(token=token):
+                r = self.get("morning", token=token)
+                self.assertEqual((r.status, r.headers["www-authenticate"]), (401, "Bearer"))
+        r = self.get("morning", token=None, headers={"Authorization": TOKEN})
+        self.assertEqual(r.status, 401)
+        self.assertEqual(self.get("morning", headers={"Host": "evil.example"}).status, 403)
+        self.assertEqual(self.get("morning", headers={"Origin": "http://127.0.0.1:8773"}).status, 403)
+        for path in ("other", "", "morning/x", "Morning"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path).status, 404)
+        r = self.http(method="GET", length=False)
+        self.assertEqual((r.status, r.headers["allow"]), (405, "POST"))
+        self.assertEqual(self.http(rpc("ping"), path="/digest/morning").status, 404)
+        self.assertEqual(self.get("morning", method="DELETE").status, 405)
+        self.assertEqual(self.get("morning", headers={"Host": "localhost:8773"}).status, 200)
+        self.assertEqual(self.http(method="GET", path="/digest/morning?x=1", length=False).status, 200)
+
+    def test_store_errors_and_unexpected_errors(self):
+        with mock.patch.object(self.store, "counts", side_effect=StoreError(BUSY)):
+            r = self.get("morning")
+        self.assertEqual((r.status, r.body.decode()), (503, BUSY))
+        self.assertEqual(r.headers["content-type"], "text/plain; charset=utf-8")
+        with mock.patch.object(self.store, "list", side_effect=RuntimeError("/home/x/secret")):
+            r = self.get("evening")
+        self.assertEqual((r.status, r.body.decode()), (500, bridge.INTERNAL))
+        self.assertNotIn("secret", self.log.getvalue())
+        self.assertIn("digest=evening type=RuntimeError", self.log.getvalue())
+
+    def test_the_log_has_the_kind_and_no_text(self):
+        self.ok("aufgaben_anlegen", aufgaben=[self.item("Zx9qMarker", liste="naechste")])
+        self.log.truncate(0)
+        self.log.seek(0)
+        self.assertIn("Zx9qMarker", self.get("evening").body.decode())
+        self.get("weekly", token="wrong")
+        lines = self.log.getvalue().splitlines()
+        self.assertRegex(lines[0], r"^mcp client=merlin digest=evening status=200 out=\d+$")
+        self.assertIn("client=- status=401", lines[1])
+        self.assertNotIn("Zx9qMarker", self.log.getvalue())
+
+    def test_no_digest_carries_the_dashboard_token(self):
+        desk_token = "d" * 43
+        (self.dir / "dashboard-token").write_text(desk_token)
+        self.fill()
+        for kind in digest.KINDS:
+            with self.subTest(kind=kind):
+                text = self.get(kind).body.decode()
+                self.assertNotIn(desk_token, text)
+                self.assertNotIn("http", text)
+                self.assertNotIn(f"/{desk_token[:8]}", text)
 
 class UpdateToolTests(BridgeTestCase):
     def test_refused_without_update_config(self):
