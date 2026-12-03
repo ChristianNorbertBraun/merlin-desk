@@ -218,6 +218,13 @@ class AccessTests(DashboardTestCase):
         self.assertTrue(r.headers["location"].startswith(f"/{TOKEN}/?hinweis="))
         self.assertEqual(self.store.counts()["eingang"], 1)
 
+    def test_the_referrer_policy_lets_browsers_send_the_origin(self):
+        # Under "no-referrer" a browser sends "Origin: null" with a same-origin form POST (Fetch spec, "append a
+        # request Origin header"); the origin check then refused every change on the owner's Mac. "same-origin"
+        # keeps the real origin for our own forms and still sends no Referer (with the path token) elsewhere.
+        policy = self.get().headers["referrer-policy"]
+        self.assertEqual(policy, "same-origin")
+
     def test_a_configured_origin(self):
         self.make(origin=PHONE)
         self.assertEqual(self.post("neu", {"titel": "Eins"}, Origin=PHONE).status, 303)
@@ -272,7 +279,7 @@ class AccessTests(DashboardTestCase):
                                  "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
                 self.assertEqual(r.headers["cache-control"], "no-store")
                 self.assertEqual(r.headers["x-content-type-options"], "nosniff")
-                self.assertEqual(r.headers["referrer-policy"], "no-referrer")
+                self.assertEqual(r.headers["referrer-policy"], "same-origin")
                 self.assertEqual(r.headers["server"], "merlin-desk")
                 self.assertNotIn("python", json.dumps(r.headers).lower())
                 if r.status >= 400:
