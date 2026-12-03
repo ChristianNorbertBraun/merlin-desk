@@ -39,29 +39,44 @@ class Clock:
 
 
 class Html(HTMLParser):
-    """Every element with its attributes, the text, and the forms with their fields and buttons."""
+    """Every element with its attributes, the text, and the forms with their fields and buttons. `nodes` also keeps
+    for every element its ancestors (indices into `nodes`) and its text, so tests can check what is inside what."""
+
+    VOID = {"input", "meta", "link", "br", "img", "hr", "source", "wbr"}
 
     def __init__(self, text: str):
         super().__init__(convert_charrefs=True)
-        self.elements, self.forms, self.data = [], [], []
+        self.elements, self.forms, self.data, self.nodes = [], [], [], []
         self._form = self._button = None
+        self._open = []
         self.feed(text)
         self.close()
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         self.elements.append((tag, attrs))
+        node = len(self.nodes)
+        self.nodes.append({"tag": tag, "attrs": a, "class": set((a.get("class") or "").split()),
+                           "parents": tuple(self._open), "text": ""})
+        if tag not in self.VOID:
+            self._open.append(node)
         if tag == "form":
-            self._form = {"action": a.get("action"), "method": a.get("method"), "fields": {}, "buttons": []}
+            self._form = {"action": a.get("action"), "method": a.get("method"), "fields": {}, "buttons": [],
+                          "node": node}
             self.forms.append(self._form)
         elif tag == "input" and self._form is not None and a.get("type") != "radio":
             self._form["fields"][a["name"]] = a.get("value", "")
         elif tag == "button" and self._form is not None:
             self._button = {"name": a.get("name"), "value": a.get("value"), "formaction": a.get("formaction"),
-                            "label": ""}
+                            "label": "", "aria-label": a.get("aria-label"), "class": a.get("class"),
+                            "node": node}
             self._form["buttons"].append(self._button)
 
     def handle_endtag(self, tag):
+        for i in range(len(self._open) - 1, -1, -1):
+            if self.nodes[self._open[i]]["tag"] == tag:
+                del self._open[i:]
+                break
         if tag == "form":
             self._form = None
         elif tag == "button":
@@ -69,6 +84,8 @@ class Html(HTMLParser):
 
     def handle_data(self, data):
         self.data.append(data)
+        for node in self._open:
+            self.nodes[node]["text"] += data
         if self._button is not None:
             self._button["label"] += data
 
@@ -79,9 +96,15 @@ class Html(HTMLParser):
     def tags(self) -> set[str]:
         return {tag for tag, _ in self.elements}
 
+    def find(self, tag: str, cls: str | None = None, inside: int | None = None) -> list[int]:
+        """The indices of the elements with this tag (and class), optionally only those inside element `inside`."""
+        return [i for i, n in enumerate(self.nodes) if n["tag"] == tag and (cls is None or cls in n["class"])
+                and (inside is None or inside in n["parents"])]
+
     def form_with(self, label: str) -> tuple[dict, dict]:
-        """The form with the button of this label, and that button."""
-        found = [(f, b) for f in self.forms for b in f["buttons"] if b["label"].strip() == label]
+        """The form with the button of this label (its text, or its aria-label without text), and that button."""
+        found = [(f, b) for f in self.forms for b in f["buttons"]
+                 if (b["label"].strip() or b["aria-label"] or "") == label]
         if len(found) != 1:
             raise AssertionError(f"{len(found)} buttons {label!r}")
         return found[0]
@@ -269,10 +292,10 @@ class PageTests(DashboardTestCase):
         self.store.done(self.add("Neu erledigt").id, source="cli")
         self.clock.t = NOW
         p = self.page()
-        for label in ("Eingang 1", "Nächste Schritte 1", "Warten auf 1", "Irgendwann/Vielleicht 0", "Erledigt 1"):
+        for label in ("Eingang 1", "Nächste Schritte 1", "Warten auf 1", "Irgendwann 0", "Erledigt 1"):
             self.assertIn(label, p.text)
         current = [dict(a)["href"] for t, a in p.elements if dict(a).get("aria-current") == "page"]
-        self.assertEqual(current, [f"/{TOKEN}/", f"/{TOKEN}/"])  # the tab Eingang and the filter Alle
+        self.assertEqual(current, [f"/{TOKEN}/", f"/{TOKEN}/"])  # the filter Alle and the list Eingang
         done = self.page("erledigt")
         self.assertIn("Neu erledigt", done.text)
         self.assertIn("erledigt am 01.12.2026", done.text)
@@ -304,16 +327,24 @@ class PageTests(DashboardTestCase):
         t = self.add("Brille abholen")
         p = self.page()
         form, tick = p.form_with("Erledigt")
-        self.assertEqual((form["action"], form["method"], tick["value"]), (f"/{TOKEN}/aufgabe/{t.id}/liste", "post",
-                                                                           "erledigt"))
-        labels = [b["label"] for b in form["buttons"]]
-        self.assertEqual(labels, ["Erledigt", "Nächste Schritte", "Irgendwann/Vielleicht", "Verwerfen",
-                                  "→ beruflich"])
-        _, area = p.form_with("→ beruflich")
-        self.assertEqual(area["formaction"], f"/{TOKEN}/aufgabe/{t.id}/bereich")
-        wait, _ = p.form_with("Warten auf")
-        self.assertEqual(wait["fields"]["ziel"], "warten")
+        self.assertEqual((form["action"], form["method"], tick["name"], tick["value"], tick["class"]),
+                         (f"/{TOKEN}/aufgabe/{t.id}/liste", "post", "ziel", "erledigt", "tick"))
+        self.assertEqual(len(form["buttons"]), 1)
+        move, _ = p.form_with("Verwerfen")
+        self.assertEqual(move["action"], f"/{TOKEN}/aufgabe/{t.id}/liste")
+        self.assertEqual([(b["label"], b["value"]) for b in move["buttons"]],
+                         [("Nächste Schritte", "naechste"), ("Irgendwann", "irgendwann"), ("Verwerfen", "verworfen")])
+        self.assertIn("drop", move["buttons"][-1]["class"].split())
+        area, button = p.form_with("Beruflich")
+        self.assertEqual((area["action"], button["name"], button["value"]),
+                         (f"/{TOKEN}/aufgabe/{t.id}/bereich", "bereich", "beruflich"))
+        self.assertIsNone(button["formaction"])
+        wait, _ = p.form_with("Warten")
+        self.assertEqual((wait["action"], wait["fields"]["ziel"]), (f"/{TOKEN}/aufgabe/{t.id}/liste", "warten"))
         self.assertIn("person", wait["fields"])
+        for f in (form, move, area, wait):
+            self.assertEqual({k: f["fields"][k] for k in ("zurueck_liste", "zurueck_bereich", "zurueck_seite")},
+                             {"zurueck_liste": "eingang", "zurueck_bereich": "", "zurueck_seite": "1"})
         self.assertIn("Erfassen", [b["label"] for f in p.forms for b in f["buttons"]])
 
     def test_paging(self):
@@ -325,7 +356,8 @@ class PageTests(DashboardTestCase):
         second = self.page("?seite=2")
         self.assertIn("Seite 2 von 2", second.text)
         self.assertEqual(len([f for f in second.forms if f["fields"].get("ziel") == "warten"]), 5)
-        self.assertEqual(self.page("?seite=3").text.count("Keine Aufgaben."), 1)
+        self.assertEqual(self.page("?seite=3").text.count("Keine Aufgaben auf dieser Seite"), 1)
+        self.assertNotIn("Eingang ist leer", self.page("?seite=3").text)
 
     def test_task_text_is_escaped(self):
         self.add("<b onclick=x>", note='"><img src=x>')
@@ -401,7 +433,8 @@ class FormTests(DashboardTestCase):
     def test_tick_move_wait_and_area(self):
         t = self.add("Brille abholen")
         p = self.follow(self.submit(self.page(), "Nächste Schritte"))
-        self.assertIn(f"#{t.id} steht jetzt in Nächste Schritte.", p.text)
+        self.assertIn("„Brille abholen“ steht jetzt in Nächste Schritte", p.text)
+        self.assertNotIn("Nächste Schritte.", p.text)
         self.assertEqual(self.store.get(t.id).list, "naechste")
         self.assertRaises(AssertionError, p.form_with, "Rückgängig")
 
@@ -410,14 +443,16 @@ class FormTests(DashboardTestCase):
         p = self.follow(self.post(f"aufgabe/{t.id}/liste", {"ziel": "warten", "person": "Optiker"}))
         self.assertEqual(self.store.get(t.id).waiting_for, "Optiker")
 
-        p = self.follow(self.submit(self.page("warten"), "→ beruflich"))
-        self.assertIn(f"#{t.id} ist jetzt beruflich.", p.text)
+        p = self.follow(self.submit(self.page("warten"), "Beruflich"))
+        self.assertIn("„Brille abholen“ ist jetzt beruflich", p.text)
+        self.assertNotIn("beruflich.", p.text)
         self.assertRaises(AssertionError, p.form_with, "Rückgängig")
         self.assertEqual(self.store.history(t.id)[-1].source, "dashboard")
         self.assertEqual((self.store.history(t.id)[-1].field, self.store.history(t.id)[-1].new), ("area", "beruflich"))
 
         p = self.follow(self.submit(self.page("warten"), "Erledigt"))
-        self.assertIn(f"#{t.id} „Brille abholen“ erledigt.", p.text)
+        flash = p.nodes[p.find("div", "flash")[0]]
+        self.assertEqual(flash["text"].replace("Rückgängig", ""), "„Brille abholen“ erledigt")
         self.assertEqual(self.store.get(t.id).list, "erledigt")
         p = self.follow(self.post(f"aufgabe/{t.id}/liste", {"ziel": "erledigt"}))
         self.assertIn("steht schon in Erledigt", p.text)
@@ -449,7 +484,8 @@ class UndoTests(DashboardTestCase):
     def test_undo_a_drop(self):
         t = self.add("Brille abholen", list="naechste")
         p = self.follow(self.submit(self.page("naechste"), "Verwerfen"))
-        self.assertIn(f"#{t.id} „Brille abholen“ verworfen.", p.text)
+        self.assertIn("„Brille abholen“ verworfen", p.text)
+        self.assertNotIn("verworfen.", p.text)
         form, _ = p.form_with("Rückgängig")
         self.assertEqual(form["action"], f"/{TOKEN}/aufgabe/{t.id}/liste")
         self.assertEqual(form["fields"]["ziel"], "naechste")
@@ -571,21 +607,202 @@ class AppTests(DashboardTestCase):
         self.assertIn("prefers-color-scheme: dark", text)
         self.assertIn("color-scheme:light dark", text)
         self.assertIn("min-height:44px", text)
-        self.assertIn("min-width:44px", text)
         self.assertIn("overflow-wrap:anywhere", text)
         style = re.search(r"<style>(.*)</style>", text, re.S).group(1)
         for value in re.findall(r"width:\s*(\d+)px", style):
             self.assertLessEqual(int(value), 375)
         self.assertNotIn(" style=", text)
 
-    def test_tabs_keep_their_width_and_wrap(self):
-        # Seen on an iPhone: flex items may shrink to their min-width (44px) while their text does not wrap, so the
-        # five tab labels were drawn over each other. Tabs must not shrink, and the row wraps instead.
-        style = re.search(r"<style>(.*)</style>", self.get().body.decode(), re.S).group(1)
-        tabs = re.search(r"\.tabs\{([^}]*)\}", style).group(1)
-        tab = re.search(r"\.tabs a\{([^}]*)\}", style).group(1)
-        self.assertIn("flex-wrap:wrap", tabs)
-        self.assertIn("flex:0 0 auto", tab)
+    def test_list_chips_keep_their_width_and_scroll(self):
+        # Seen on an iPhone: flex items may shrink to their min-width while their text does not wrap, so the five
+        # list labels were drawn over each other. The chips must not shrink; their one row scrolls sideways.
+        rules = css_rules(self.get().body.decode())
+        self.assertIn("overflow-x:auto", rules[".lists"])
+        self.assertNotIn("flex-wrap:wrap", rules[".lists"])
+        self.assertIn("scrollbar-width:none", rules[".lists"])
+        self.assertIn("display:none", rules[".lists::-webkit-scrollbar"])
+        self.assertIn("flex:0 0 auto", rules[".lists a"])
+
+    def test_css_weights_widths_and_tap_targets(self):
+        text = self.get().body.decode()
+        style = re.search(r"<style>(.*)</style>", text, re.S).group(1)
+        self.assertEqual(set(re.findall(r"font-weight:\s*([^;}]+)", style)), {"400", "500"})
+        self.assertNotIn("bold", style)
+        widths = re.findall(r"(?<![-\w])(?:min-|max-)?width:\s*(\d+)px", style)
+        self.assertTrue(widths)
+        for value in widths:
+            self.assertLessEqual(int(value), 375)
+        rules = css_rules(text)
+        for selector in (".tick", "summary"):
+            self.assertIn("width:44px", rules[selector].split(";"))
+            self.assertIn("height:44px", rules[selector].split(";"))
+        self.assertIn("min-height:44px", rules[".primary"])
+        for selector in (".lists a", ".seg a", ".chip", ".areas label", ".flash button"):
+            height = re.search(r"min-height:(\d+)px", rules[selector])
+            self.assertGreaterEqual(int(height.group(1)), 32, selector)
+        self.assertEqual(style.count("--accent:"), 2)  # one accent per scheme
+        self.assertIn("prefers-color-scheme: dark", style)
+        self.assertIn("position:fixed", rules[".dock"])
+        self.assertIn("safe-area-inset-bottom", rules[".dock"])
+        self.assertRegex(rules["main"], r"padding:[^;]* 200px")
+        self.assertIn("grid-template-columns:44px 1fr 44px", rules[".task"])
+        self.assertIn("grid-column:2/4", rules["details[open]"])
+
+
+def css_rules(page: str) -> dict[str, str]:
+    """The declarations of each top-level rule of the page's stylesheet, by selector (the last one wins)."""
+    style = re.search(r"<style>(.*)</style>", page, re.S).group(1)
+    style = re.sub(r"@media[^{]*\{.*?\}\}", "", style)
+    return {selector.strip(): body for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", style)
+            for selector in selectors.split(",")}
+
+
+class LayoutTests(DashboardTestCase):
+    def test_the_dock_comes_after_the_tasks_and_holds_the_add_form_and_the_flash(self):
+        for i in range(25):
+            self.add(f"Aufgabe {i} " + "xyz"[i % 3] * (i + 1))
+        p = self.page()
+        dock = p.find("div", "dock")
+        self.assertEqual(len(dock), 1)
+        dock = dock[0]
+        self.assertEqual(p.find("div", "flash"), [])
+        self.assertLess(p.find("ul", "tasks")[0], dock)
+        self.assertLess(p.find("nav", "pages")[0], dock)
+        main = p.find("main")[0]
+        self.assertNotIn(main, p.nodes[dock]["parents"])
+        add, = [f for f in p.forms if f["action"] == f"/{TOKEN}/neu"]
+        self.assertIn(dock, p.nodes[add["node"]]["parents"])
+        title = [i for i in p.find("input", inside=dock) if p.nodes[i]["attrs"].get("name") == "titel"]
+        self.assertEqual(p.nodes[title[0]]["attrs"]["placeholder"], "Neue Aufgabe")
+        radios = [p.nodes[i]["parents"][-1] for i in p.find("input", inside=dock)
+                  if p.nodes[i]["attrs"].get("type") == "radio"]
+        self.assertEqual([p.nodes[i]["tag"] for i in radios], ["label"] * 3)
+        fieldset, = p.find("fieldset", "areas", inside=dock)
+        self.assertTrue(all(fieldset in p.nodes[i]["parents"] for i in radios))
+        self.assertEqual([p.nodes[i]["text"] for i in radios], ["Automatisch", "Privat", "Beruflich"])
+        form, button = p.form_with("Erfassen")
+        self.assertIs(form, add)
+        self.assertEqual(button["class"], "primary")
+
+        t = self.store.list().items[0]
+        p = self.follow(self.post(f"aufgabe/{t.id}/liste", {"ziel": "erledigt"}))
+        flash, = p.find("div", "flash")
+        self.assertIn(p.find("div", "dock")[0], p.nodes[flash]["parents"])
+        undo, _ = p.form_with("Rückgängig")
+        self.assertIn(flash, p.nodes[undo["node"]]["parents"])
+        add, = [f for f in p.forms if f["action"] == f"/{TOKEN}/neu"]
+        self.assertLess(flash, add["node"])
+        self.assertNotIn(flash, p.nodes[add["node"]]["parents"])
+
+    def test_a_duplicate_note_offers_its_button_in_the_dock(self):
+        self.add("Brille abholen")
+        p = self.follow(self.post("neu", {"titel": "brille abholen!"}))
+        form, _ = p.form_with("Trotzdem anlegen")
+        self.assertIn(p.find("div", "dock")[0], p.nodes[form["node"]]["parents"])
+
+    def test_one_tick_per_row_and_the_rest_in_its_details(self):
+        self.add("Brille abholen")
+        self.add("Angebot", list="naechste")
+        self.add("Unterlagen", list="warten", person="Frau Kern")
+        self.add("Segeln lernen", list="irgendwann", note="vielleicht")
+        for liste in ("", "naechste", "warten", "irgendwann"):
+            with self.subTest(liste=liste):
+                p = self.page(liste)
+                rows = p.find("li", "task")
+                self.assertEqual(len(rows), 1)
+                row = rows[0]
+                details, = p.find("details", inside=row)
+                forms = [f for f in p.forms if row in p.nodes[f["node"]]["parents"]]
+                outside = [f for f in forms if details not in p.nodes[f["node"]]["parents"]]
+                self.assertEqual(len(outside), 1)
+                tick, = outside[0]["buttons"]
+                self.assertEqual((tick["class"], tick["name"], tick["value"], tick["aria-label"]),
+                                 ("tick", "ziel", "erledigt", "Erledigt"))
+                self.assertEqual(outside[0]["method"], "post")
+                self.assertTrue(len(forms) >= 3)
+                summary, = p.find("summary", inside=details)
+                self.assertEqual((p.nodes[summary]["attrs"].get("aria-label"), p.nodes[summary]["text"]),
+                                 ("Mehr", "⋯"))
+                menu, = p.find("div", "menu", inside=details)
+                for f in forms:
+                    if f is not outside[0]:
+                        self.assertIn(menu, p.nodes[f["node"]]["parents"])
+                captions = [p.nodes[i]["text"] for i in p.find("p", inside=menu)]
+                expected = ["Verschieben nach", "Bereich"] if liste == "warten" else \
+                    ["Verschieben nach", "Warten auf", "Bereich"]
+                self.assertEqual(captions, expected)
+                body, = p.find("div", "body", inside=row)
+                self.assertEqual([c for n in p.find("p", inside=body) for c in p.nodes[n]["class"]][:2],
+                                 ["title", "meta"])
+
+    def test_the_done_list_has_no_tick_button(self):
+        self.store.done(self.add("Brille abholen").id, source="cli")
+        self.store.done(self.add("Paket holen").id, source="cli")
+        p = self.page("erledigt")
+        rows = p.find("li", "task")
+        self.assertEqual(len(rows), 2)
+        buttons = [b for f in p.forms for b in f["buttons"]]
+        self.assertFalse([b for b in buttons if "tick" in (b["class"] or "").split()])
+        self.assertFalse([b for b in buttons if b["value"] == "erledigt"])
+        for row in rows:
+            done, = p.find("span", "tick", inside=row)
+            self.assertIn("done", p.nodes[done]["class"])
+            self.assertEqual(p.find("button", inside=done), [])
+
+    def test_header_filter_and_list_switcher(self):
+        self.add("Brille abholen")
+        self.add("Angebot", list="naechste", area="beruflich", area_reason="gesagt")
+        self.add("Rechnung", list="naechste")
+        p = self.page("naechste")
+        h1, = p.find("h1")
+        count, = p.find("span", "n", inside=h1)
+        self.assertEqual((p.nodes[h1]["text"], p.nodes[count]["text"]), ("Nächste Schritte2", "2"))
+        later = self.page("irgendwann")
+        self.assertEqual(later.nodes[later.find("h1")[0]]["text"], "Irgendwann/Vielleicht0")
+        seg, = p.find("nav", "seg")
+        self.assertIn(p.find("header", "head")[0], p.nodes[seg]["parents"])
+        self.assertIn(p.find("header", "head")[0], p.nodes[h1]["parents"])
+        links = p.find("a", inside=seg)
+        self.assertEqual([p.nodes[i]["text"] for i in links], ["Alle", "Privat", "Beruflich"])
+        self.assertEqual([p.nodes[i]["text"] for i in links if p.nodes[i]["attrs"].get("aria-current") == "page"],
+                         ["Alle"])
+        lists, = p.find("nav", "lists")
+        links = p.find("a", inside=lists)
+        self.assertEqual([p.nodes[i]["text"] for i in links],
+                         ["Eingang 1", "Nächste Schritte 2", "Warten auf 0", "Irgendwann 0", "Erledigt 0"])
+        self.assertEqual([p.nodes[i]["text"] for i in links if p.nodes[i]["attrs"].get("aria-current") == "page"],
+                         ["Nächste Schritte 2"])
+        self.assertLess(seg, lists)
+        self.assertLess(lists, p.find("ul", "tasks")[0])
+        work = self.page("naechste?bereich=beruflich")
+        h1, = work.find("h1")
+        self.assertEqual(work.nodes[work.find("span", "n", inside=h1)[0]]["text"], "1")
+        seg, = work.find("nav", "seg")
+        self.assertEqual([work.nodes[i]["text"] for i in work.find("a", inside=seg)
+                          if work.nodes[i]["attrs"].get("aria-current") == "page"], ["Beruflich"])
+
+    def test_empty_states(self):
+        texts = {"": "Eingang ist leer", "naechste": "Keine nächsten Schritte", "warten": "Du wartest auf niemanden",
+                 "irgendwann": "Nichts für irgendwann", "erledigt": "In den letzten 30 Tagen nichts erledigt"}
+        for liste, text in texts.items():
+            with self.subTest(liste=liste):
+                p = self.page(liste)
+                empty, = p.find("p", "empty")
+                self.assertEqual(p.nodes[empty]["text"], text)
+                self.assertFalse(text.endswith("."))
+                self.assertEqual(p.find("ul", "tasks"), [])
+
+    def test_no_style_attribute_with_and_without_a_flash(self):
+        t = self.add("Brille abholen", note="Notiz")
+        self.add("Unterlagen", list="warten", person="Frau Kern")
+        pages = [self.get(liste) for liste in ("", "naechste", "warten", "irgendwann", "erledigt")]
+        pages.append(self.http("GET", self.post(f"aufgabe/{t.id}/liste", {"ziel": "erledigt"}).headers["location"]))
+        pages.append(self.http("GET", self.post("neu", {"titel": " "}).headers["location"]))
+        for r in pages:
+            p = self.parse(r)
+            for tag, attrs in p.elements:
+                self.assertNotIn("style", dict(attrs), tag)
+        self.assertEqual(len(self.parse(pages[-2]).find("div", "flash")), 1)
 
 
 class LogTests(DashboardTestCase):

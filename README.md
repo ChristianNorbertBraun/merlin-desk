@@ -34,7 +34,7 @@ Due dates, a "today" list and projects are left out on purpose. In GTD a date be
 
 - **Tools** (German names, for the chat agent): list, add (one or several), move between lists, change, find by
   description, and the area rules.
-- **Dashboard**: one page per list with counts, an input field at the top, a tap to tick a task off or move it. No
+- **Dashboard**: one page per list with counts, a capture bar at the bottom, a tap to tick a task off or move it. No
   script, reachable only on the tailnet, installable on the iPhone home screen.
 - **Digests**: the Next Actions in the morning, the open ones and "what's on your mind?" in the evening, and a weekly
   review on Sunday. Plain text from the store, no model involved.
@@ -76,8 +76,8 @@ the port and the clients it found.
 `serve` also starts the dashboard for the owner on `127.0.0.1` (port from `[dashboard] port`, default 8774; it must
 differ from the MCP port, and a busy port stops the service with a config error). One page per list (Eingang,
 Nächste Schritte, Warten auf, Irgendwann/Vielleicht, and Erledigt of the last 30 days) with counts, a filter by area,
-a field at the top that captures into Eingang (the area rules decide unless the owner picks an area), and per task
-buttons to tick it off, move it, wait on someone or switch its area. A likely duplicate is shown as "schon da: …"
+a capture bar at the bottom edge that captures into Eingang (the area rules decide unless the owner picks an area),
+and per task a round tick that marks it done plus a "⋯" menu to move it, wait on someone or switch its area. A likely duplicate is shown as "schon da: …"
 with a button to add it anyway. After a task is ticked off or dropped (Verwerfen) the page offers "Rückgängig" for
 15 minutes, which puts it back where it was (in Warten auf with the same person and date). Nothing is deleted.
 
