@@ -1,4 +1,5 @@
-"""The dashboard for the owner: one server-rendered page per list on 127.0.0.1, reached through `tailscale serve`.
+"""The dashboard for the owner: one server-rendered page with all five lists as swipeable panels, on 127.0.0.1,
+reached through `tailscale serve`.
 
 No script anywhere: every change is a plain form (POST, then a 303 redirect back to the page). Every page lives
 under a secret path token (`dashboard-token` in the config directory), because other users of the machine can reach
@@ -90,6 +91,7 @@ class Note:
     action: Action | None = None
     leaving: Task | None = None
     leaving_to: str | None = None
+    leaving_page: int = 1
     fresh: int | None = None
 
 
@@ -235,7 +237,7 @@ class Dashboard:
                 undo += [("person", before.waiting_for or ""), ("seit", before.waiting_since or "")]
             return Note(f"„{task.title}“ {CLOSED_WORDS[task.list]}",
                         action=Action("Rückgängig", f"aufgabe/{task_id}/liste", tuple(undo)),
-                        leaving=before, leaving_to=task.list)
+                        leaving=before, leaving_to=task.list, leaving_page=self.back_from(fields).page)
         return Note(f"„{task.title}“ steht jetzt in {LIST_NAMES[task.list]}")
 
     def post_area(self, task_id: int, fields: dict[str, str]) -> Note:
@@ -254,7 +256,7 @@ class Dashboard:
             tasks = self.store.list(name, area, p, limit=PAGE_SIZE,
                                     closed_days=DONE_DAYS if name == "erledigt" else None)
             panels.append(self._panel(Back(name, area, p), tasks, counts, note))
-        body = ('<h1 class="sr">Merlins Schreibtisch</h1>' + self._tabs(counts)
+        body = ('<h1 class="sr">Merlins Schreibtisch</h1>' + self._tabs(counts, liste)
                 + '<div class="pager">' + "".join(panels) + "</div>")
         back = Back(liste, area, page)
         dock = (f'<div class="dock"><div class="in">{self._note(note, back) if note else ""}'
@@ -266,20 +268,22 @@ class Dashboard:
         rows = [(t, "") for t in tasks.items]
         if note is not None and note.fresh is not None:
             rows = [(t, "fresh" if t.id == note.fresh else "") for t, _ in rows]
-        if note is not None and note.leaving is not None and note.leaving.list == name and page == 1:
+        if note is not None and note.leaving is not None and note.leaving.list == name and page == note.leaving_page:
             gone = note.leaving
             by = "closed" if name == "erledigt" else "created"
             rows.append((gone, "leaving"))
             rows.sort(key=lambda r: (getattr(r[0], by) or "", r[0].id), reverse=True)
         head = (f'<header class="head"><h2 id="t-{name}">{esc(LIST_NAMES[name])}<span class="n">{counts[name]}</span>'
                 f"</h2>{self._filter(back)}</header>")
+        body = ""
         if rows:
             items = "".join(self._leaving(t, note.leaving_to) if kind == "leaving" else self._task(t, back, kind)
                             for t, kind in rows)
             body = f'<ul class="tasks">{items}</ul>'
-        else:
+        if not tasks.items:  # also after the last task left: the message shows once its row has folded away
             empty = "Keine Aufgaben auf dieser Seite" if page > 1 and tasks.total > 0 else EMPTY[name]
-            body = f'<p class="empty">{esc(empty)}</p>'
+            late = " late" if rows else ""
+            body += f'<p class="empty{late}">{esc(empty)}</p>'
         if tasks.pages > 1:
             links = []
             if page > 1:
@@ -343,9 +347,14 @@ class Dashboard:
                     + f'<button type="submit">{esc(a.label)}</button></form>')
         return out + "</div>"
 
-    def _tabs(self, counts: dict[str, int]) -> str:
-        """The lists as chips that jump to their panel (a fragment link: no reload)."""
-        links = [f'<a href="#l-{name}">{esc(SHORT_NAMES[name])} <span>{counts[name]}</span></a>' for name in TABS]
+    def _tabs(self, counts: dict[str, int], here: str) -> str:
+        """The lists as chips that jump to their panel (a fragment link: no reload). The chip of the list in the
+        address is marked `here`: where scroll-driven animations exist, the chip follows the swipe instead. Not
+        `aria-current`: after a swipe it may not be the panel on screen."""
+        links = []
+        for name in TABS:
+            mark = ' class="here"' if name == here else ""  # no backslash in f-string expressions: Python 3.11
+            links.append(f'<a href="#l-{name}"{mark}>{esc(SHORT_NAMES[name])} <span>{counts[name]}</span></a>')
         return '<nav class="lists" aria-label="Listen">' + "".join(links) + "</nav>"
 
     def _filter(self, back: Back) -> str:
@@ -454,6 +463,7 @@ color:var(--text-2);text-decoration:none;font-size:13px;line-height:20px;transit
 border-radius:10px;border:1px solid var(--line);color:var(--text-2);text-decoration:none;font-size:14px;white-space:nowrap}
 .lists a span{color:var(--muted);font-variant-numeric:tabular-nums}
 .lists a span{transition:color 150ms var(--ease)}
+.lists a.here{background:var(--text);color:var(--page);border-color:transparent}
 .pager{display:flex;align-items:flex-start;overflow-x:auto;scroll-snap-type:x mandatory;overscroll-behavior-x:contain;margin:0 -16px;scrollbar-width:none}
 .pager::-webkit-scrollbar{display:none}
 .panel{flex:0 0 100%;min-width:0;padding:16px 16px 0;scroll-snap-align:start;scroll-snap-stop:always;scroll-margin-top:56px}
@@ -515,19 +525,20 @@ details[open] .menu{animation:rise 220ms var(--ease) both}
 .flash{animation:rise 300ms var(--ease) both}
 .fresh{animation:fresh 1600ms var(--ease) both}
 .fresh .body{animation:rise 320ms var(--ease) both}
-.leaving{overflow:hidden;max-height:160px;animation:leave 360ms var(--ease) 1400ms forwards}
+.leaving{overflow:hidden;animation:leave 360ms var(--ease) 1400ms forwards}
 .leaving .tick.done span{animation:fill 180ms var(--ease) both}
 .leaving .title,.leaving .meta{color:var(--muted)}
 .leaving.erledigt .title{text-decoration:line-through;text-decoration-thickness:1.5px;
 animation:strike 300ms var(--ease) 120ms both}
 .leaving.verworfen{animation-delay:700ms}
+.empty.late{animation:rise 300ms var(--ease) 1600ms both}
 .leaving.verworfen .tick.done span{animation:none;background:none}
 @keyframes rise{from{opacity:0;transform:translateY(8px)}}
 @keyframes fresh{from{background-color:var(--accent-soft)}to{background-color:transparent}}
 @keyframes fill{from{background-color:transparent;border-color:var(--muted)}to{background-color:var(--accent);
 border-color:var(--accent)}}
 @keyframes strike{from{text-decoration-color:transparent}to{text-decoration-color:currentColor}}
-@keyframes leave{to{max-height:0;opacity:0;padding-top:0;padding-bottom:0;border-bottom-width:0}}
+@keyframes leave{from{max-height:320px}to{max-height:0;opacity:0;padding-top:0;padding-bottom:0;border-bottom-width:0}}
 @view-transition{navigation:auto}
 ::view-transition-old(root),::view-transition-new(root){animation-duration:200ms;animation-timing-function:var(--ease)}
 @supports (animation-timeline:scroll()){
@@ -545,8 +556,10 @@ main{timeline-scope:--pager}
 @keyframes chip3{0%,37%{background-color:transparent;color:var(--text-2);border-color:var(--line)}38%,62%{background-color:var(--text);color:var(--page);border-color:transparent}63%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
 @keyframes chip4{0%,62%{background-color:transparent;color:var(--text-2);border-color:var(--line)}63%,87%{background-color:var(--text);color:var(--page);border-color:transparent}88%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
 @keyframes chip5{0%,87%{background-color:transparent;color:var(--text-2);border-color:var(--line)}88%,100%{background-color:var(--text);color:var(--page);border-color:transparent}}
-@media (prefers-reduced-motion:reduce){*,::view-transition-group(*),::view-transition-old(*),::view-transition-new(*)
-{animation:none!important;transition:none!important}}
+@media (prefers-reduced-motion:reduce){*:not(.lists a){animation:none!important;transition:none!important}
+.lists a{transition:none!important}.leaving{display:none}}
+@media (prefers-reduced-motion:reduce){::view-transition-group(*),::view-transition-old(*),::view-transition-new(*)
+{animation:none!important}}
 """.replace("\n", "")
 
 

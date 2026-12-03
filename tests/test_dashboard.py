@@ -906,14 +906,47 @@ class MotionTests(DashboardTestCase):
         self.assertEqual(len(fresh), 1)
         self.assertIn("Neu", p.nodes[fresh[0]]["text"])
         self.assertIn(fresh[0], p.find("li", "task", inside=self.panel(p, "eingang")))
-        self.assertEqual([i for i in self.page().find("li", "task") if "fresh" in self.page().nodes[i]["class"]], [])
+        again = self.page()
+        self.assertEqual([i for i in again.find("li", "task") if "fresh" in again.nodes[i]["class"]], [])
 
     def test_the_page_number_belongs_to_the_list_in_the_address(self):
         for i in range(25):
             self.add(f"Aufgabe {i} " + "xyz"[i % 3] * (i + 1))
+            self.add(f"Schritt {i} " + "uvw"[i % 3] * (i + 1), list="naechste")
         p = self.page("naechste?seite=2")
+        self.assertIn("Seite 2 von 2", p.nodes[self.panel(p, "naechste")]["text"])
+        self.assertEqual(len(p.find("li", "task", inside=self.panel(p, "naechste"))), 5)
         self.assertIn("Seite 1 von 2", p.nodes[self.panel(p, "eingang")]["text"])
         self.assertEqual(len(p.find("li", "task", inside=self.panel(p, "eingang"))), 20)
+
+    def test_a_tick_on_page_two_animates_there(self):
+        tasks = [self.add(f"Aufgabe {i} " + "xyz"[i % 3] * (i + 1)) for i in range(25)]
+        oldest = tasks[0]  # newest first: the oldest is on page 2
+        p = self.follow(self.post(f"aufgabe/{oldest.id}/liste",
+                                  {"ziel": "erledigt", "zurueck_liste": "eingang", "zurueck_seite": "2"}))
+        self.assertIn("Seite 2 von 2", p.nodes[self.panel(p, "eingang")]["text"])
+        leaving = p.find("li", "leaving", inside=self.panel(p, "eingang"))
+        self.assertEqual(len(leaving), 1)
+        self.assertIn("Aufgabe 0", p.nodes[leaving[0]]["text"])
+
+    def test_ticking_the_last_task_shows_the_empty_list_after_it_folds(self):
+        task = self.add("Einzige Aufgabe")
+        p = self.follow(self.post(f"aufgabe/{task.id}/liste", {"ziel": "erledigt", "zurueck_liste": "eingang"}))
+        inbox = self.panel(p, "eingang")
+        empty, = p.find("p", "empty", inside=inbox)
+        self.assertEqual(p.nodes[empty]["class"], {"empty", "late"})
+        self.assertEqual(p.nodes[empty]["text"], "Eingang ist leer")
+        self.assertEqual(len(p.find("li", "leaving", inside=inbox)), 1)
+        again = self.page()
+        empty, = again.find("p", "empty", inside=self.panel(again, "eingang"))
+        self.assertEqual(again.nodes[empty]["class"], {"empty"})  # on the next load without delay
+
+    def test_the_chip_of_the_list_in_the_address_is_marked(self):
+        p = self.page("warten")
+        lists, = p.find("nav", "lists")
+        marked = [p.nodes[i]["text"] for i in p.find("a", inside=lists) if "here" in p.nodes[i]["class"]]
+        self.assertEqual(marked, ["Warten auf 0"])
+        self.assertEqual([i for i in p.find("a", inside=lists) if p.nodes[i]["attrs"].get("aria-current")], [])
 
     def test_redirects_land_on_the_panel_the_form_came_from(self):
         task = self.add("Angebot", list="warten", person="Frau Kern")
@@ -939,9 +972,14 @@ class MotionTests(DashboardTestCase):
         self.assertIn("@view-transition{navigation:auto}", style)
         self.assertIn("view-transition-name:dock", rules[".dock"])
         self.assertIn("@supports (animation-timeline:scroll())", style)
-        reduced = re.search(r"@media \(prefers-reduced-motion:reduce\)\{(.*?\})\}", style).group(1)
-        self.assertIn("animation:none!important", reduced)
-        self.assertIn("transition:none!important", reduced)
+        blocks = re.findall(r"@media \(prefers-reduced-motion:reduce\)\{(.*?\})\}", style)
+        self.assertEqual(len(blocks), 2)
+        reduced, transitions = blocks
+        self.assertIn("*:not(.lists a){animation:none!important;transition:none!important}", reduced)
+        self.assertIn(".leaving{display:none}", reduced)  # without the fold it must not stay on screen
+        self.assertNotIn("view-transition", reduced)  # older Safari drops a selector list with unknown pseudos
+        self.assertIn("::view-transition-group(*)", transitions)
+        self.assertIn("background:var(--text)", rules[".lists a.here"])
         easings = set(re.findall(r"cubic-bezier\([^)]*\)", style))
         self.assertEqual(easings, {"cubic-bezier(.22,1,.36,1)"})  # one easing for all motion
         for name in ("ease-in", "ease-out", "ease-in-out", "transition:all", "animate-pulse"):
