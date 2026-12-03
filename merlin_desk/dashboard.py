@@ -1,4 +1,5 @@
-"""The dashboard for the owner: one server-rendered page per list on 127.0.0.1, reached through `tailscale serve`.
+"""The dashboard for the owner: one server-rendered page with all five lists as swipeable panels, on 127.0.0.1,
+reached through `tailscale serve`.
 
 No script anywhere: every change is a plain form (POST, then a 303 redirect back to the page). Every page lives
 under a secret path token (`dashboard-token` in the config directory), because other users of the machine can reach
@@ -82,10 +83,16 @@ class Action:
 
 @dataclass(frozen=True)
 class Note:
-    """The result of a POST, shown once on the page the redirect leads to."""
+    """The result of a POST, shown once on the page the redirect leads to. `leaving` is the task as it was before a
+    tick or a drop (shown once more in its old list, struck through, then folding away; `leaving_to` says which);
+    `fresh` is the id of a task just added (briefly highlighted)."""
     text: str
     error: bool = False
     action: Action | None = None
+    leaving: Task | None = None
+    leaving_to: str | None = None
+    leaving_page: int = 1
+    fresh: int | None = None
 
 
 @dataclass(frozen=True)
@@ -182,11 +189,12 @@ class Dashboard:
 
     def page_url(self, back: Back, hinweis: str | None = None, liste: str | None = None,
                  area: str | None | bool = False, page: int | None = None) -> str:
+        """The page of a list, ending in that list's panel anchor, so the browser lands on its panel."""
         liste = back.liste if liste is None else liste
         area = back.area if area is False else area
         page = back.page if page is None else page
         return self.url("" if liste == "eingang" else liste, bereich=area, seite=page if page > 1 else None,
-                        hinweis=hinweis)
+                        hinweis=hinweis) + f"#l-{liste}"
 
     # -- posts -------------------------------------------------------------------------------------------------
 
@@ -207,7 +215,7 @@ class Dashboard:
             again = Action("Trotzdem anlegen", "neu", (("titel", title), ("bereich", chosen), ("trotzdem", "1")))
             return Note(f"schon da: #{d.id} {d.title} ({LIST_NAMES[d.list]})", action=again)
         why = f"Regel „{r.rule.phrase}“" if r.area_reason == "regel" else AREA_REASON_NAMES[r.area_reason]
-        return Note(f"Angelegt in {LIST_NAMES[r.task.list]}: {r.task.title} ({r.task.area}, {why})")
+        return Note(f"Angelegt in {LIST_NAMES[r.task.list]}: {r.task.title} ({r.task.area}, {why})", fresh=r.task.id)
 
     def post_move(self, task_id: int, fields: dict[str, str]) -> Note:
         to = fields.get("ziel", "")
@@ -228,7 +236,8 @@ class Dashboard:
             if before.list == "warten":
                 undo += [("person", before.waiting_for or ""), ("seit", before.waiting_since or "")]
             return Note(f"„{task.title}“ {CLOSED_WORDS[task.list]}",
-                        action=Action("Rückgängig", f"aufgabe/{task_id}/liste", tuple(undo)))
+                        action=Action("Rückgängig", f"aufgabe/{task_id}/liste", tuple(undo)),
+                        leaving=before, leaving_to=task.list, leaving_page=self.back_from(fields).page)
         return Note(f"„{task.title}“ steht jetzt in {LIST_NAMES[task.list]}")
 
     def post_area(self, task_id: int, fields: dict[str, str]) -> Note:
@@ -238,17 +247,43 @@ class Dashboard:
     # -- the page ----------------------------------------------------------------------------------------------
 
     def render(self, liste: str, area: str | None, page: int, note: Note | None) -> bytes:
+        """All five lists as panels of one horizontal pager (swipe between them); `page` is the page of the list in
+        the address, the others show their first page. The capture bar goes back to the Eingang."""
         counts = self.store.counts(area, closed_days=DONE_DAYS)
-        tasks = self.store.list(liste, area, page, limit=PAGE_SIZE,
-                                closed_days=DONE_DAYS if liste == "erledigt" else None)
+        panels = []
+        for name in TABS:
+            p = page if name == liste else 1
+            tasks = self.store.list(name, area, p, limit=PAGE_SIZE,
+                                    closed_days=DONE_DAYS if name == "erledigt" else None)
+            panels.append(self._panel(Back(name, area, p), tasks, counts, note))
+        body = ('<h1 class="sr">Merlins Schreibtisch</h1>' + self._tabs(counts, liste)
+                + '<div class="pager">' + "".join(panels) + "</div>")
         back = Back(liste, area, page)
-        parts = [f'<header class="head"><h1>{esc(LIST_NAMES[liste])}<span class="n">{counts[liste]}</span></h1>'
-                 f"{self._filter(back)}</header>", self._tabs(back, counts)]
-        if tasks.items:
-            parts.append('<ul class="tasks">' + "".join(self._task(t, back) for t in tasks.items) + "</ul>")
-        else:
-            empty = "Keine Aufgaben auf dieser Seite" if page > 1 and tasks.total > 0 else EMPTY[liste]
-            parts.append(f'<p class="empty">{esc(empty)}</p>')
+        dock = (f'<div class="dock"><div class="in">{self._note(note, back) if note else ""}'
+                f"{self._add_form(Back('eingang', area, 1))}</div></div>")
+        return self._document(LIST_NAMES[liste], body, dock)
+
+    def _panel(self, back: Back, tasks, counts: dict[str, int], note: Note | None) -> str:
+        name, page = back.liste, back.page
+        rows = [(t, "") for t in tasks.items]
+        if note is not None and note.fresh is not None:
+            rows = [(t, "fresh" if t.id == note.fresh else "") for t, _ in rows]
+        if note is not None and note.leaving is not None and note.leaving.list == name and page == note.leaving_page:
+            gone = note.leaving
+            by = "closed" if name == "erledigt" else "created"
+            rows.append((gone, "leaving"))
+            rows.sort(key=lambda r: (getattr(r[0], by) or "", r[0].id), reverse=True)
+        head = (f'<header class="head"><h2 id="t-{name}">{esc(LIST_NAMES[name])}<span class="n">{counts[name]}</span>'
+                f"</h2>{self._filter(back)}</header>")
+        body = ""
+        if rows:
+            items = "".join(self._leaving(t, note.leaving_to) if kind == "leaving" else self._task(t, back, kind)
+                            for t, kind in rows)
+            body = f'<ul class="tasks">{items}</ul>'
+        if not tasks.items:  # also after the last task left: the message shows once its row has folded away
+            empty = "Keine Aufgaben auf dieser Seite" if page > 1 and tasks.total > 0 else EMPTY[name]
+            late = " late" if rows else ""
+            body += f'<p class="empty{late}">{esc(empty)}</p>'
         if tasks.pages > 1:
             links = []
             if page > 1:
@@ -256,10 +291,8 @@ class Dashboard:
             links.append(f"<span>Seite {tasks.page} von {tasks.pages}</span>")
             if page < tasks.pages:
                 links.append(f'<a href="{esc(self.page_url(back, page=page + 1))}">Weiter</a>')
-            parts.append('<nav class="pages">' + "".join(links) + "</nav>")
-        dock = (f'<div class="dock"><div class="in">{self._note(note, back) if note else ""}'
-                f"{self._add_form(back)}</div></div>")
-        return self._document(LIST_NAMES[liste], "".join(parts), dock)
+            body += '<nav class="pages">' + "".join(links) + "</nav>"
+        return f'<section class="panel" id="l-{name}" aria-labelledby="t-{name}">{head}{body}</section>'
 
     def error_page(self, message: str) -> bytes:
         body = (f'<p class="flash error">{esc(message)}</p>'
@@ -314,12 +347,14 @@ class Dashboard:
                     + f'<button type="submit">{esc(a.label)}</button></form>')
         return out + "</div>"
 
-    def _tabs(self, back: Back, counts: dict[str, int]) -> str:
+    def _tabs(self, counts: dict[str, int], here: str) -> str:
+        """The lists as chips that jump to their panel (a fragment link: no reload). The chip of the list in the
+        address is marked `here`: where scroll-driven animations exist, the chip follows the swipe instead. Not
+        `aria-current`: after a swipe it may not be the panel on screen."""
         links = []
         for name in TABS:
-            current = ' aria-current="page"' if name == back.liste else ""
-            links.append(f'<a href="{esc(self.page_url(back, liste=name, page=1))}"{current}>'
-                         f"{esc(SHORT_NAMES[name])} <span>{counts[name]}</span></a>")
+            mark = ' class="here"' if name == here else ""  # no backslash in f-string expressions: Python 3.11
+            links.append(f'<a href="#l-{name}"{mark}>{esc(SHORT_NAMES[name])} <span>{counts[name]}</span></a>')
         return '<nav class="lists" aria-label="Listen">' + "".join(links) + "</nav>"
 
     def _filter(self, back: Back) -> str:
@@ -334,7 +369,14 @@ class Dashboard:
         days = (self.clock().astimezone(timezone.utc).date() - start).days
         return "seit heute" if days <= 0 else "seit 1 Tag" if days == 1 else f"seit {days} Tagen"
 
-    def _task(self, t: Task, back: Back) -> str:
+    def _leaving(self, t: Task, to: str | None) -> str:
+        """A task just ticked or dropped, once more in its old place: no forms, the ring fills, the title is struck
+        through (ticked) or fades (dropped), then the row folds away."""
+        kind = "verworfen" if to == "verworfen" else "erledigt"
+        return (f'<li class="task leaving {kind}" aria-hidden="true"><span class="tick done"><span></span></span>'
+                f'<div class="body"><p class="title">{esc(t.title)}</p><p class="meta">{esc(t.area)}</p></div></li>')
+
+    def _task(self, t: Task, back: Back, kind: str = "") -> str:
         """One row: the tick (a static ring in Erledigt), the text, and the other actions folded into "⋯"."""
         meta = [esc(t.area)]
         if t.list == "warten" and t.waiting_for:
@@ -344,10 +386,11 @@ class Dashboard:
             meta.append(f"erledigt am {t.closed[8:10]}.{t.closed[5:7]}.{t.closed[:4]}")
         move = esc(self.url(f"aufgabe/{t.id}/liste"))
         fields = self._back_fields(back)
+        cls = "task fresh" if kind == "fresh" else "task"
         if t.list == "erledigt":
-            out = '<li class="task"><span class="tick done" aria-hidden="true"><span></span></span>'
+            out = f'<li class="{cls}"><span class="tick done" aria-hidden="true"><span></span></span>'
         else:
-            out = (f'<li class="task"><form method="post" action="{move}">{fields}'
+            out = (f'<li class="{cls}"><form method="post" action="{move}">{fields}'
                    '<button class="tick" type="submit" name="ziel" value="erledigt" aria-label="Erledigt">'
                    "<span></span></button></form>")
         out += (f'<div class="body"><p class="title">{esc(t.title)}</p>'
@@ -393,7 +436,7 @@ STYLE = """
 :root{color-scheme:light dark;
 --page:#f7f4ee;--card:#fffdf9;--line:rgba(31,27,22,.09);--text:#1f1b16;--text-2:#5f584f;--muted:#8a847a;
 --accent:#2f5d50;--accent-text:#f7f4ee;--accent-soft:rgba(47,93,80,.10);--neg:#dc2626;
---shadow:0 1px 2px rgba(0,0,0,.05),0 8px 24px rgba(0,0,0,.06)}
+--shadow:0 1px 2px rgba(0,0,0,.05),0 8px 24px rgba(0,0,0,.06);--ease:cubic-bezier(.22,1,.36,1)}
 @media (prefers-color-scheme: dark){:root{
 --page:#161513;--card:#1c1a18;--line:rgba(239,233,222,.08);--text:#efe9de;--text-2:#aaa398;--muted:#8a847a;
 --accent:#8fc2ab;--accent-text:#161513;--accent-soft:rgba(143,194,171,.12);--neg:#e5484d;--shadow:none}}
@@ -401,31 +444,35 @@ STYLE = """
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--page);color:var(--text);
 font:15px/22px -apple-system,"SF Pro Text",system-ui,sans-serif;font-weight:400}
-main{max-width:40rem;margin:0 auto;padding:max(24px,env(safe-area-inset-top)) 16px 200px}
+main{max-width:40rem;margin:0 auto;padding:max(16px,env(safe-area-inset-top)) 16px 200px}
 p{margin:0}
-button{font:inherit;color:inherit}
+button{font:inherit;color:inherit;transition:transform 120ms var(--ease),background-color 150ms var(--ease),color 150ms var(--ease)}
+button:active{transform:scale(.97)}
 form{margin:0}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .head{display:flex;flex-direction:column;align-items:flex-start;gap:12px}
-h1{margin:0;font-size:28px;line-height:32px;font-weight:500;letter-spacing:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-h1 .n{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:8px}
+h2{margin:0;font-size:28px;line-height:32px;font-weight:500;letter-spacing:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+h2 .n{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:8px}
 .seg{display:inline-flex;gap:4px;padding:4px;border-radius:10px;background:var(--accent-soft)}
 .seg a{min-height:32px;padding:0 12px;display:inline-flex;align-items:center;border-radius:8px;
-color:var(--text-2);text-decoration:none;font-size:13px;line-height:20px}
+color:var(--text-2);text-decoration:none;font-size:13px;line-height:20px;transition:background-color 150ms var(--ease),color 150ms var(--ease)}
 .seg a[aria-current]{background:var(--card);color:var(--text);box-shadow:var(--shadow)}
-.lists{display:flex;gap:8px;overflow-x:auto;margin:16px -16px 0;padding:0 16px 4px;scrollbar-width:none}
+.lists{position:sticky;top:0;z-index:2;display:flex;gap:8px;overflow-x:auto;margin:0 -16px;padding:8px 16px;background:var(--page);scrollbar-width:none;view-transition-name:lists}
 .lists::-webkit-scrollbar{display:none}
 .lists a{flex:0 0 auto;min-height:36px;padding:0 12px;display:inline-flex;align-items:center;gap:8px;
 border-radius:10px;border:1px solid var(--line);color:var(--text-2);text-decoration:none;font-size:14px;white-space:nowrap}
 .lists a span{color:var(--muted);font-variant-numeric:tabular-nums}
-.lists a[aria-current]{border-color:transparent;background:var(--text);color:var(--page)}
-.lists a[aria-current] span{color:inherit;opacity:.7}
+.lists a span{transition:color 150ms var(--ease)}
+.lists a.here{background:var(--text);color:var(--page);border-color:transparent}
+.pager{display:flex;align-items:flex-start;overflow-x:auto;scroll-snap-type:x mandatory;overscroll-behavior-x:contain;margin:0 -16px;scrollbar-width:none}
+.pager::-webkit-scrollbar{display:none}
+.panel{flex:0 0 100%;min-width:0;padding:16px 16px 0;scroll-snap-align:start;scroll-snap-stop:always;scroll-margin-top:56px}
 .tasks{list-style:none;margin:24px 0 0;padding:0;border-top:1px solid var(--line)}
 .task{display:grid;grid-template-columns:44px 1fr 44px;gap:4px;align-items:start;padding:8px 0;
 border-bottom:1px solid var(--line)}
 .task>form,.tick.done{grid-column:1}
 .tick{width:44px;height:44px;border:0;background:none;display:grid;place-items:center;padding:0;cursor:pointer}
-.tick span{width:22px;height:22px;border-radius:50%;border:1.5px solid var(--muted);display:block}
+.tick span{width:22px;height:22px;border-radius:50%;border:1.5px solid var(--muted);display:block;transition:background-color 150ms var(--ease),border-color 150ms var(--ease)}
 .tick:active span{background:var(--accent-soft);border-color:var(--accent)}
 .tick.done{cursor:default}
 .tick.done span{background:var(--muted);border-color:var(--muted)}
@@ -451,7 +498,7 @@ border:1px solid var(--line);box-shadow:var(--shadow)}
 .empty{margin:48px 0;text-align:center;color:var(--muted)}
 .pages{display:flex;justify-content:space-between;align-items:center;margin-top:16px;color:var(--muted)}
 .pages a{min-height:44px;display:inline-flex;align-items:center;padding:0 12px;color:var(--text-2)}
-.dock{position:fixed;left:0;right:0;bottom:0;background:var(--page);border-top:1px solid var(--line);
+.dock{position:fixed;left:0;right:0;bottom:0;background:var(--page);border-top:1px solid var(--line);view-transition-name:dock;
 padding:12px 16px max(12px,env(safe-area-inset-bottom))}
 .dock .in{max-width:40rem;margin:0 auto}
 .flash{margin:0 0 12px;padding:8px 12px;border-radius:10px;background:var(--accent-soft);font-size:14px;line-height:20px;
@@ -474,6 +521,45 @@ font-size:13px;color:var(--text-2);cursor:pointer}
 .areas input:checked+span{color:var(--text)}
 .areas label:has(input:checked){background:var(--accent-soft)}
 .areas label:has(input:focus-visible){outline:2px solid var(--text)}
+details[open] .menu{animation:rise 220ms var(--ease) both}
+.flash{animation:rise 300ms var(--ease) both}
+.fresh{animation:fresh 1600ms var(--ease) both}
+.fresh .body{animation:rise 320ms var(--ease) both}
+.leaving{overflow:hidden;animation:leave 360ms var(--ease) 1400ms forwards}
+.leaving .tick.done span{animation:fill 180ms var(--ease) both}
+.leaving .title,.leaving .meta{color:var(--muted)}
+.leaving.erledigt .title{text-decoration:line-through;text-decoration-thickness:1.5px;
+animation:strike 300ms var(--ease) 120ms both}
+.leaving.verworfen{animation-delay:700ms}
+.empty.late{animation:rise 300ms var(--ease) 1600ms both}
+.leaving.verworfen .tick.done span{animation:none;background:none}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}}
+@keyframes fresh{from{background-color:var(--accent-soft)}to{background-color:transparent}}
+@keyframes fill{from{background-color:transparent;border-color:var(--muted)}to{background-color:var(--accent);
+border-color:var(--accent)}}
+@keyframes strike{from{text-decoration-color:transparent}to{text-decoration-color:currentColor}}
+@keyframes leave{from{max-height:320px}to{max-height:0;opacity:0;padding-top:0;padding-bottom:0;border-bottom-width:0}}
+@view-transition{navigation:auto}
+::view-transition-old(root),::view-transition-new(root){animation-duration:200ms;animation-timing-function:var(--ease)}
+@supports (animation-timeline:scroll()){
+main{timeline-scope:--pager}
+.pager{scroll-timeline:--pager x}
+.lists a{animation-duration:1ms;animation-timing-function:linear;animation-fill-mode:both;animation-timeline:--pager}
+.lists a:nth-child(1){animation-name:chip1}
+.lists a:nth-child(2){animation-name:chip2}
+.lists a:nth-child(3){animation-name:chip3}
+.lists a:nth-child(4){animation-name:chip4}
+.lists a:nth-child(5){animation-name:chip5}
+}
+@keyframes chip1{0%,12%{background-color:var(--text);color:var(--page);border-color:transparent}13%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
+@keyframes chip2{0%,12%{background-color:transparent;color:var(--text-2);border-color:var(--line)}13%,37%{background-color:var(--text);color:var(--page);border-color:transparent}38%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
+@keyframes chip3{0%,37%{background-color:transparent;color:var(--text-2);border-color:var(--line)}38%,62%{background-color:var(--text);color:var(--page);border-color:transparent}63%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
+@keyframes chip4{0%,62%{background-color:transparent;color:var(--text-2);border-color:var(--line)}63%,87%{background-color:var(--text);color:var(--page);border-color:transparent}88%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
+@keyframes chip5{0%,87%{background-color:transparent;color:var(--text-2);border-color:var(--line)}88%,100%{background-color:var(--text);color:var(--page);border-color:transparent}}
+@media (prefers-reduced-motion:reduce){*:not(.lists a){animation:none!important;transition:none!important}
+.lists a{transition:none!important}.leaving{display:none}}
+@media (prefers-reduced-motion:reduce){::view-transition-group(*),::view-transition-old(*),::view-transition-new(*)
+{animation:none!important}}
 """.replace("\n", "")
 
 
