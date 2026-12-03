@@ -52,7 +52,10 @@ SECURITY_HEADERS = (
     ("Content-Security-Policy", CSP),
     ("Cache-Control", "no-store"),
     ("X-Content-Type-Options", "nosniff"),
-    ("Referrer-Policy", "no-referrer"),
+    # same-origin, not no-referrer: under no-referrer a browser sends "Origin: null" with a form POST (Fetch spec,
+    # "append a request Origin header"), and the origin check would refuse every change. The page links nowhere
+    # else, so the path token still never leaves in a Referer.
+    ("Referrer-Policy", "same-origin"),
 )
 HTML_TYPE = "text/html; charset=utf-8"
 
