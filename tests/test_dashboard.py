@@ -101,10 +101,12 @@ class Html(HTMLParser):
         return [i for i, n in enumerate(self.nodes) if n["tag"] == tag and (cls is None or cls in n["class"])
                 and (inside is None or inside in n["parents"])]
 
-    def form_with(self, label: str) -> tuple[dict, dict]:
-        """The form with the button of this label (its text, or its aria-label without text), and that button."""
+    def form_with(self, label: str, inside: int | None = None) -> tuple[dict, dict]:
+        """The form with the button of this label (its text, or its aria-label without text), and that button;
+        with `inside`, only forms inside that element (for example one list's panel)."""
         found = [(f, b) for f in self.forms for b in f["buttons"]
-                 if (b["label"].strip() or b["aria-label"] or "") == label]
+                 if (b["label"].strip() or b["aria-label"] or "") == label
+                 and (inside is None or inside in self.nodes[f["node"]]["parents"])]
         if len(found) != 1:
             raise AssertionError(f"{len(found)} buttons {label!r}")
         return found[0]
@@ -125,6 +127,7 @@ class DashboardTestCase(unittest.TestCase):
         self.handler = dashboard.make_handler(self.dash)
 
     def http(self, method: str, path: str, body: bytes = b"", headers: dict | None = None) -> Response:
+        path = path.split("#", 1)[0]  # a browser never sends the fragment (the redirects end in a panel anchor)
         h = {"Host": HOST}
         if method == "POST":
             h.update({"Origin": SAME, "Content-Type": "application/x-www-form-urlencoded",
@@ -153,15 +156,23 @@ class DashboardTestCase(unittest.TestCase):
         self.assertNoScript(text)
         return Html(text)
 
+    @staticmethod
+    def panel(page: Html, name: str) -> int:
+        """The node of a list's panel (all five lists are on every page)."""
+        found = [i for i in page.find("section", "panel") if page.nodes[i]["attrs"].get("id") == f"l-{name}"]
+        if len(found) != 1:
+            raise AssertionError(f"{len(found)} panels {name!r}")
+        return found[0]
+
     def follow(self, r: Response) -> Html:
         self.assertEqual(r.status, 303, r.body)
         location = r.headers["location"]
         self.assertTrue(location.startswith(f"/{TOKEN}/"), location)
         return self.parse(self.http("GET", location))
 
-    def submit(self, page: Html, label: str) -> Response:
+    def submit(self, page: Html, label: str, inside: int | None = None) -> Response:
         """Press a button of a page: its form's fields plus the button's own name and value, to its action."""
-        form, button = page.form_with(label)
+        form, button = page.form_with(label, inside)
         fields = dict(form["fields"])
         if button["name"]:
             fields[button["name"]] = button["value"]
@@ -302,7 +313,9 @@ class PageTests(DashboardTestCase):
         for label in ("Eingang 1", "Nächste Schritte 1", "Warten auf 1", "Irgendwann 0", "Erledigt 1"):
             self.assertIn(label, p.text)
         current = [dict(a)["href"] for t, a in p.elements if dict(a).get("aria-current") == "page"]
-        self.assertEqual(current, [f"/{TOKEN}/", f"/{TOKEN}/"])  # the filter Alle and the list Eingang
+        self.assertEqual(current, [f"/{TOKEN}/#l-eingang", f"/{TOKEN}/naechste#l-naechste", f"/{TOKEN}/warten#l-warten",
+                                   f"/{TOKEN}/irgendwann#l-irgendwann", f"/{TOKEN}/erledigt#l-erledigt"])
+        # the filter Alle of each panel; the chips have no current item (the visible panel is not known)
         done = self.page("erledigt")
         self.assertIn("Neu erledigt", done.text)
         self.assertIn("erledigt am 01.12.2026", done.text)
@@ -315,7 +328,7 @@ class PageTests(DashboardTestCase):
         self.assertNotIn("Angebot", self.page("naechste?bereich=privat").text)
         for label in ("Alle", "Privat", "Beruflich"):
             self.assertIn(label, work.text)
-        self.assertIn(f"/{TOKEN}/warten?bereich=beruflich", [dict(a).get("href") for _, a in work.elements])
+        self.assertIn(f"/{TOKEN}/warten?bereich=beruflich#l-warten", [dict(a).get("href") for _, a in work.elements])
 
     def test_waiting_shows_the_person_and_the_days(self):
         self.clock.t = NOW - timedelta(days=3)
@@ -359,7 +372,7 @@ class PageTests(DashboardTestCase):
             self.add(f"Aufgabe {i} " + "xyz"[i % 3] * (i + 1))
         p = self.page()
         self.assertIn("Seite 1 von 2", p.text)
-        self.assertIn(f"/{TOKEN}/?seite=2", [dict(a).get("href") for _, a in p.elements])
+        self.assertIn(f"/{TOKEN}/?seite=2#l-eingang", [dict(a).get("href") for _, a in p.elements])
         second = self.page("?seite=2")
         self.assertIn("Seite 2 von 2", second.text)
         self.assertEqual(len([f for f in second.forms if f["fields"].get("ziel") == "warten"]), 5)
@@ -432,10 +445,10 @@ class FormTests(DashboardTestCase):
     def test_the_redirect_uses_only_valid_values(self):
         r = self.post("neu", {"titel": "x", "zurueck_liste": "verworfen", "zurueck_bereich": "<b>",
                               "zurueck_seite": "99999999"})
-        self.assertRegex(r.headers["location"], rf"^/{TOKEN}/\?hinweis=[A-Za-z0-9_-]+$")
+        self.assertRegex(r.headers["location"], rf"^/{TOKEN}/\?hinweis=[A-Za-z0-9_-]+#l-eingang$")
         r = self.post("neu", {"titel": "y", "zurueck_liste": "warten", "zurueck_bereich": "beruflich",
                               "zurueck_seite": "2"})
-        self.assertRegex(r.headers["location"], rf"^/{TOKEN}/warten\?bereich=beruflich&seite=2&hinweis=")
+        self.assertRegex(r.headers["location"], rf"^/{TOKEN}/warten\?bereich=beruflich&seite=2&hinweis=[^#]+#l-warten$")
 
     def test_tick_move_wait_and_area(self):
         t = self.add("Brille abholen")
@@ -471,7 +484,8 @@ class FormTests(DashboardTestCase):
         a = self.add("Brille abholen")
         self.store.done(a.id, source="cli")
         self.add("brille abholen!")
-        p = self.follow(self.submit(self.page("erledigt"), "Nächste Schritte"))
+        page = self.page("erledigt")
+        p = self.follow(self.submit(page, "Nächste Schritte", inside=self.panel(page, "erledigt")))
         self.assertIn(f"#{a.id} nicht verschoben, schon offen: #2 brille abholen! (Eingang)", p.text)
         self.assertEqual(self.store.get(a.id).list, "erledigt")
         self.follow(self.submit(p, "Trotzdem verschieben"))
@@ -657,11 +671,23 @@ class AppTests(DashboardTestCase):
 
 
 def css_rules(page: str) -> dict[str, str]:
-    """The declarations of each top-level rule of the page's stylesheet, by selector (the last one wins)."""
+    """The declarations of each top-level rule of the page's stylesheet, by selector (the last one wins). At-rules
+    (@media, @supports, @keyframes, @view-transition) and everything nested in them are skipped."""
     style = re.search(r"<style>(.*)</style>", page, re.S).group(1)
-    style = re.sub(r"@media[^{]*\{.*?\}\}", "", style)
-    return {selector.strip(): body for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", style)
-            for selector in selectors.split(",")}
+    rules, depth, start, selector = {}, 0, 0, ""
+    for i, c in enumerate(style):
+        if c == "{":
+            if depth == 0:
+                selector, start = style[start:i].strip(), i + 1
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                if not selector.startswith("@"):
+                    for s in selector.split(","):
+                        rules[s.strip()] = style[start:i]
+                start = i + 1
+    return rules
 
 
 class LayoutTests(DashboardTestCase):
@@ -715,7 +741,7 @@ class LayoutTests(DashboardTestCase):
         for liste in ("", "naechste", "warten", "irgendwann"):
             with self.subTest(liste=liste):
                 p = self.page(liste)
-                rows = p.find("li", "task")
+                rows = p.find("li", "task", inside=self.panel(p, liste or "eingang"))
                 self.assertEqual(len(rows), 1)
                 row = rows[0]
                 details, = p.find("details", inside=row)
@@ -761,30 +787,38 @@ class LayoutTests(DashboardTestCase):
         self.add("Angebot", list="naechste", area="beruflich", area_reason="gesagt")
         self.add("Rechnung", list="naechste")
         p = self.page("naechste")
-        h1, = p.find("h1")
-        count, = p.find("span", "n", inside=h1)
-        self.assertEqual((p.nodes[h1]["text"], p.nodes[count]["text"]), ("Nächste Schritte2", "2"))
-        later = self.page("irgendwann")
-        self.assertEqual(later.nodes[later.find("h1")[0]]["text"], "Irgendwann/Vielleicht0")
-        seg, = p.find("nav", "seg")
-        self.assertIn(p.find("header", "head")[0], p.nodes[seg]["parents"])
-        self.assertIn(p.find("header", "head")[0], p.nodes[h1]["parents"])
+        self.assertEqual(p.nodes[p.find("h1")[0]]["class"], {"sr"})  # one h1 for the page, for screen readers
+        panel = self.panel(p, "naechste")
+        h2, = p.find("h2", inside=panel)
+        count, = p.find("span", "n", inside=h2)
+        self.assertEqual((p.nodes[h2]["text"], p.nodes[count]["text"]), ("Nächste Schritte2", "2"))
+        self.assertEqual(p.nodes[p.find("h2", inside=self.panel(p, "irgendwann"))[0]]["text"],
+                         "Irgendwann/Vielleicht0")
+        seg, = p.find("nav", "seg", inside=panel)
+        head, = p.find("header", "head", inside=panel)
+        self.assertIn(head, p.nodes[seg]["parents"])
         links = p.find("a", inside=seg)
         self.assertEqual([p.nodes[i]["text"] for i in links], ["Alle", "Privat", "Beruflich"])
+        self.assertEqual([p.nodes[i]["attrs"]["href"] for i in links],
+                         [f"/{TOKEN}/naechste#l-naechste", f"/{TOKEN}/naechste?bereich=privat#l-naechste",
+                          f"/{TOKEN}/naechste?bereich=beruflich#l-naechste"])
         self.assertEqual([p.nodes[i]["text"] for i in links if p.nodes[i]["attrs"].get("aria-current") == "page"],
                          ["Alle"])
         lists, = p.find("nav", "lists")
-        links = p.find("a", inside=lists)
-        self.assertEqual([p.nodes[i]["text"] for i in links],
+        chips = p.find("a", inside=lists)
+        self.assertEqual([p.nodes[i]["text"] for i in chips],
                          ["Eingang 1", "Nächste Schritte 2", "Warten auf 0", "Irgendwann 0", "Erledigt 0"])
-        self.assertEqual([p.nodes[i]["text"] for i in links if p.nodes[i]["attrs"].get("aria-current") == "page"],
-                         ["Nächste Schritte 2"])
-        self.assertLess(seg, lists)
-        self.assertLess(lists, p.find("ul", "tasks")[0])
+        self.assertEqual([p.nodes[i]["attrs"]["href"] for i in chips],
+                         ["#l-eingang", "#l-naechste", "#l-warten", "#l-irgendwann", "#l-erledigt"])
+        pager, = p.find("div", "pager")
+        self.assertLess(lists, pager)
+        self.assertEqual([p.nodes[i]["attrs"]["id"] for i in p.find("section", "panel", inside=pager)],
+                         ["l-eingang", "l-naechste", "l-warten", "l-irgendwann", "l-erledigt"])
         work = self.page("naechste?bereich=beruflich")
-        h1, = work.find("h1")
-        self.assertEqual(work.nodes[work.find("span", "n", inside=h1)[0]]["text"], "1")
-        seg, = work.find("nav", "seg")
+        panel = self.panel(work, "naechste")
+        h2, = work.find("h2", inside=panel)
+        self.assertEqual(work.nodes[work.find("span", "n", inside=h2)[0]]["text"], "1")
+        seg, = work.find("nav", "seg", inside=panel)
         self.assertEqual([work.nodes[i]["text"] for i in work.find("a", inside=seg)
                           if work.nodes[i]["attrs"].get("aria-current") == "page"], ["Beruflich"])
 
@@ -794,7 +828,8 @@ class LayoutTests(DashboardTestCase):
         for liste, text in texts.items():
             with self.subTest(liste=liste):
                 p = self.page(liste)
-                empty, = p.find("p", "empty")
+                panel = self.panel(p, liste or "eingang")
+                empty, = p.find("p", "empty", inside=panel)
                 self.assertEqual(p.nodes[empty]["text"], text)
                 self.assertFalse(text.endswith("."))
                 self.assertEqual(p.find("ul", "tasks"), [])
@@ -818,11 +853,107 @@ class HeaderCssTests(DashboardTestCase):
         # below, so it jumped when switching lists. The title is one line and the filter always its own row.
         style = re.search(r"<style>(.*)</style>", self.get().body.decode(), re.S).group(1)
         head = re.search(r"\.head\{([^}]*)\}", style).group(1)
-        h1 = re.search(r"(?<![\w.-])h1\{([^}]*)\}", style).group(1)
+        h1 = re.search(r"(?<![\w.-])h2\{([^}]*)\}", style).group(1)
         self.assertIn("flex-direction:column", head)
         self.assertNotIn("flex-wrap", head)
         self.assertIn("white-space:nowrap", h1)
         self.assertIn("text-overflow:ellipsis", h1)
+
+
+class MotionTests(DashboardTestCase):
+    """Swiping between the lists, the struck-through tick, the fresh row and the transitions: all without script."""
+
+    def test_a_tick_shows_the_task_once_more_struck_through_in_its_old_place(self):
+        older = self.add("Fahrrad putzen")
+        task = self.add("Brille <b>abholen</b>")
+        newer = self.add("Paket holen")
+        p = self.follow(self.post(f"aufgabe/{task.id}/liste", {"ziel": "erledigt", "zurueck_liste": "eingang"}))
+        inbox = self.panel(p, "eingang")
+        rows = p.find("li", "task", inside=inbox)
+        leaving = [i for i in rows if "leaving" in p.nodes[i]["class"]]
+        self.assertEqual(len(leaving), 1)
+        row = leaving[0]
+        self.assertEqual(p.nodes[row]["class"], {"task", "leaving", "erledigt"})
+        self.assertEqual(p.nodes[row]["attrs"].get("aria-hidden"), "true")
+        self.assertIn("Brille <b>abholen</b>", p.nodes[row]["text"])  # escaped: text, not an element
+        self.assertEqual(p.find("b"), [])
+        self.assertEqual([f for f in p.forms if row in p.nodes[f["node"]]["parents"]], [])  # nothing to press
+        order = [p.nodes[i]["text"] for i in rows]
+        self.assertEqual([o.split("privat")[0] for o in order],
+                         ["Paket holen", "Brille <b>abholen</b>", "Fahrrad putzen"])  # in its old place
+        self.assertIn("Brille <b>abholen</b>", p.nodes[self.panel(p, "erledigt")]["text"])
+        self.assertEqual(self.store.get(task.id).list, "erledigt")
+        again = self.page()  # the note is used up: no leaving row any more
+        self.assertEqual([i for i in again.find("li", "task") if "leaving" in again.nodes[i]["class"]], [])
+        self.assertTrue(older and newer)
+
+    def test_a_drop_fades_without_strike(self):
+        task = self.add("Steuer machen", list="naechste")
+        p = self.follow(self.post(f"aufgabe/{task.id}/liste", {"ziel": "verworfen", "zurueck_liste": "naechste"}))
+        row, = [i for i in p.find("li", "task", inside=self.panel(p, "naechste")) if "leaving" in p.nodes[i]["class"]]
+        self.assertEqual(p.nodes[row]["class"], {"task", "leaving", "verworfen"})
+
+    def test_a_move_between_open_lists_leaves_no_ghost(self):
+        task = self.add("Brille abholen")
+        p = self.follow(self.post(f"aufgabe/{task.id}/liste", {"ziel": "naechste", "zurueck_liste": "eingang"}))
+        self.assertEqual([i for i in p.find("li", "task") if "leaving" in p.nodes[i]["class"]], [])
+        self.assertIn("Brille abholen", p.nodes[self.panel(p, "naechste")]["text"])
+
+    def test_a_new_task_is_fresh_once(self):
+        self.add("Alt")
+        p = self.follow(self.post("neu", {"titel": "Neu", "zurueck_liste": "eingang"}))
+        fresh = [i for i in p.find("li", "task") if "fresh" in p.nodes[i]["class"]]
+        self.assertEqual(len(fresh), 1)
+        self.assertIn("Neu", p.nodes[fresh[0]]["text"])
+        self.assertIn(fresh[0], p.find("li", "task", inside=self.panel(p, "eingang")))
+        self.assertEqual([i for i in self.page().find("li", "task") if "fresh" in self.page().nodes[i]["class"]], [])
+
+    def test_the_page_number_belongs_to_the_list_in_the_address(self):
+        for i in range(25):
+            self.add(f"Aufgabe {i} " + "xyz"[i % 3] * (i + 1))
+        p = self.page("naechste?seite=2")
+        self.assertIn("Seite 1 von 2", p.nodes[self.panel(p, "eingang")]["text"])
+        self.assertEqual(len(p.find("li", "task", inside=self.panel(p, "eingang"))), 20)
+
+    def test_redirects_land_on_the_panel_the_form_came_from(self):
+        task = self.add("Angebot", list="warten", person="Frau Kern")
+        r = self.post(f"aufgabe/{task.id}/liste", {"ziel": "naechste", "zurueck_liste": "warten"})
+        self.assertTrue(r.headers["location"].endswith("#l-warten"), r.headers["location"])
+        r = self.post("neu", {"titel": "Neu"})
+        self.assertTrue(r.headers["location"].endswith("#l-eingang"), r.headers["location"])
+        p = self.page("warten")
+        form, _ = p.form_with("Erfassen")
+        self.assertEqual(form["fields"]["zurueck_liste"], "eingang")  # new tasks go to the Eingang: so does the page
+
+    def test_the_motion_css(self):
+        text = self.get().body.decode()
+        style = re.search(r"<style>(.*)</style>", text, re.S).group(1)
+        rules = css_rules(text)
+        self.assertIn("scroll-snap-type:x mandatory", rules[".pager"])
+        self.assertIn("overflow-x:auto", rules[".pager"])
+        # no smooth scrolling: a redirect that ends in #l-naechste must land there, not slide over from Eingang
+        self.assertNotIn("scroll-behavior:smooth", style)
+        self.assertIn("scroll-snap-align:start", rules[".panel"])
+        self.assertIn("flex:0 0 100%", rules[".panel"])
+        self.assertIn("position:sticky", rules[".lists"])
+        self.assertIn("@view-transition{navigation:auto}", style)
+        self.assertIn("view-transition-name:dock", rules[".dock"])
+        self.assertIn("@supports (animation-timeline:scroll())", style)
+        reduced = re.search(r"@media \(prefers-reduced-motion:reduce\)\{(.*?\})\}", style).group(1)
+        self.assertIn("animation:none!important", reduced)
+        self.assertIn("transition:none!important", reduced)
+        easings = set(re.findall(r"cubic-bezier\([^)]*\)", style))
+        self.assertEqual(easings, {"cubic-bezier(.22,1,.36,1)"})  # one easing for all motion
+        for name in ("ease-in", "ease-out", "ease-in-out", "transition:all", "animate-pulse"):
+            self.assertNotIn(name, style)
+        transitions = [int(d) for d in re.findall(r"transition:[^;}]*?(\d+)ms", style)]
+        self.assertTrue(transitions)
+        self.assertLessEqual(max(transitions), 220)  # presses and hovers: quick
+        animations = dict(re.findall(r"animation:(\w+) (\d+)ms", style))
+        self.assertEqual(set(animations), {"rise", "fresh", "leave", "fill", "strike"})
+        for name, ms in animations.items():
+            if name != "fresh":  # the highlight of a new row fades slowly on purpose (colour only)
+                self.assertLessEqual(int(ms), 400, name)
 
 
 class LogTests(DashboardTestCase):
