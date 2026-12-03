@@ -56,9 +56,11 @@ SECURITY_HEADERS = (
 )
 HTML_TYPE = "text/html; charset=utf-8"
 
-# What a move button says, by its target list.
-MOVE_LABELS = {"eingang": "Eingang", "naechste": "Nächste Schritte", "irgendwann": "Irgendwann/Vielleicht",
-               "erledigt": "Erledigt", "verworfen": "Verwerfen"}
+# The short names on the list chips and the move buttons, and what an empty list says.
+SHORT_NAMES = {"eingang": "Eingang", "naechste": "Nächste Schritte", "warten": "Warten auf",
+               "irgendwann": "Irgendwann", "erledigt": "Erledigt"}
+EMPTY = {"eingang": "Eingang ist leer", "naechste": "Keine nächsten Schritte", "warten": "Du wartest auf niemanden",
+         "irgendwann": "Nichts für irgendwann", "erledigt": f"In den letzten {DONE_DAYS} Tagen nichts erledigt"}
 CLOSED_WORDS = {"erledigt": "erledigt", "verworfen": "verworfen"}
 
 
@@ -222,13 +224,13 @@ class Dashboard:
             undo = [("ziel", before.list)]
             if before.list == "warten":
                 undo += [("person", before.waiting_for or ""), ("seit", before.waiting_since or "")]
-            return Note(f"#{task.id} „{task.title}“ {CLOSED_WORDS[task.list]}.",
+            return Note(f"„{task.title}“ {CLOSED_WORDS[task.list]}",
                         action=Action("Rückgängig", f"aufgabe/{task_id}/liste", tuple(undo)))
-        return Note(f"#{task.id} steht jetzt in {LIST_NAMES[task.list]}.")
+        return Note(f"„{task.title}“ steht jetzt in {LIST_NAMES[task.list]}")
 
     def post_area(self, task_id: int, fields: dict[str, str]) -> Note:
         r = self.store.change(task_id, area=fields.get("bereich", ""), source=SOURCE)
-        return Note(f"#{r.task.id} ist jetzt {r.task.area}.")
+        return Note(f"„{r.task.title}“ ist jetzt {r.task.area}")
 
     # -- the page ----------------------------------------------------------------------------------------------
 
@@ -237,12 +239,13 @@ class Dashboard:
         tasks = self.store.list(liste, area, page, limit=PAGE_SIZE,
                                 closed_days=DONE_DAYS if liste == "erledigt" else None)
         back = Back(liste, area, page)
-        parts = [self._add_form(back), self._note(note, back) if note else "", self._tabs(back, counts),
-                 self._filter(back)]
+        parts = [f'<header class="head"><h1>{esc(LIST_NAMES[liste])}<span class="n">{counts[liste]}</span></h1>'
+                 f"{self._filter(back)}</header>", self._tabs(back, counts)]
         if tasks.items:
             parts.append('<ul class="tasks">' + "".join(self._task(t, back) for t in tasks.items) + "</ul>")
         else:
-            parts.append('<p class="empty">Keine Aufgaben.</p>')
+            empty = "Keine Aufgaben auf dieser Seite" if page > 1 and tasks.total > 0 else EMPTY[liste]
+            parts.append(f'<p class="empty">{esc(empty)}</p>')
         if tasks.pages > 1:
             links = []
             if page > 1:
@@ -250,15 +253,18 @@ class Dashboard:
             links.append(f"<span>Seite {tasks.page} von {tasks.pages}</span>")
             if page < tasks.pages:
                 links.append(f'<a href="{esc(self.page_url(back, page=page + 1))}">Weiter</a>')
-            parts.append('<nav class="pages row">' + "".join(links) + "</nav>")
-        return self._document(LIST_NAMES[liste], "".join(parts))
+            parts.append('<nav class="pages">' + "".join(links) + "</nav>")
+        dock = (f'<div class="dock"><div class="in">{self._note(note, back) if note else ""}'
+                f"{self._add_form(back)}</div></div>")
+        return self._document(LIST_NAMES[liste], "".join(parts), dock)
 
     def error_page(self, message: str) -> bytes:
         body = (f'<p class="flash error">{esc(message)}</p>'
                 f'<p><a href="{esc(self.url())}">Neu laden</a></p>')
         return self._document("Fehler", body)
 
-    def _document(self, title: str, body: str) -> bytes:
+    def _document(self, title: str, body: str, dock: str = "") -> bytes:
+        """The page; `dock` is the capture bar after `main`, fixed to the bottom edge."""
         head = "".join([
             '<meta charset="utf-8">',
             '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
@@ -274,7 +280,7 @@ class Dashboard:
             f'<link rel="icon" type="image/png" sizes="192x192" href="{esc(self.url("icon-192.png"))}">',
             f"<style>{STYLE}</style>",
         ])
-        return (f'<!doctype html><html lang="de"><head>{head}</head><body><main>{body}</main></body></html>'
+        return (f'<!doctype html><html lang="de"><head>{head}</head><body><main>{body}</main>{dock}</body></html>'
                 ).encode()
 
     def _back_fields(self, back: Back) -> str:
@@ -289,12 +295,12 @@ class Dashboard:
         choices = [("auto", "Automatisch")] + [(a, a.capitalize()) for a in self.areas]
         radios = "".join(
             f'<label><input type="radio" name="bereich" value="{esc(value)}"{" checked" if value == "auto" else ""}>'
-            f" {esc(label)}</label>" for value, label in choices)
+            f"<span>{esc(label)}</span></label>" for value, label in choices)
         return (f'<form class="add" method="post" action="{esc(self.url("neu"))}">{self._back_fields(back)}'
-                '<div class="row"><input type="text" name="titel" required maxlength="200" enterkeyhint="done" '
-                'autocomplete="off" placeholder="Neue Aufgabe für den Eingang" aria-label="Neue Aufgabe">'
-                '<button class="main" type="submit">Erfassen</button></div>'
-                f'<fieldset class="row areas"><legend>Bereich</legend>{radios}</fieldset></form>')
+                '<div class="compose"><input type="text" name="titel" required maxlength="200" enterkeyhint="done" '
+                'autocomplete="off" placeholder="Neue Aufgabe" aria-label="Neue Aufgabe">'
+                '<button class="primary" type="submit">Erfassen</button></div>'
+                f'<fieldset class="areas"><legend class="sr">Bereich</legend>{radios}</fieldset></form>')
 
     def _note(self, note: Note, back: Back) -> str:
         out = f'<div class="flash{" error" if note.error else ""}" role="status"><p>{esc(note.text)}</p>'
@@ -310,15 +316,15 @@ class Dashboard:
         for name in TABS:
             current = ' aria-current="page"' if name == back.liste else ""
             links.append(f'<a href="{esc(self.page_url(back, liste=name, page=1))}"{current}>'
-                         f'{esc(LIST_NAMES[name])} <span class="count">{counts[name]}</span></a>')
-        return '<nav class="tabs" aria-label="Listen">' + "".join(links) + "</nav>"
+                         f"{esc(SHORT_NAMES[name])} <span>{counts[name]}</span></a>")
+        return '<nav class="lists" aria-label="Listen">' + "".join(links) + "</nav>"
 
     def _filter(self, back: Back) -> str:
         links = []
         for area, label in [(None, "Alle")] + [(a, a.capitalize()) for a in self.areas]:
             current = ' aria-current="page"' if area == back.area else ""
             links.append(f'<a href="{esc(self.page_url(back, area=area, page=1))}"{current}>{esc(label)}</a>')
-        return '<nav class="filter row" aria-label="Bereich">' + "".join(links) + "</nav>"
+        return '<nav class="seg" aria-label="Bereich">' + "".join(links) + "</nav>"
 
     def _waited(self, since: str) -> str:
         start = datetime.strptime(since, STAMP).replace(tzinfo=timezone.utc).date()
@@ -326,37 +332,42 @@ class Dashboard:
         return "seit heute" if days <= 0 else "seit 1 Tag" if days == 1 else f"seit {days} Tagen"
 
     def _task(self, t: Task, back: Back) -> str:
+        """One row: the tick (a static ring in Erledigt), the text, and the other actions folded into "⋯"."""
         meta = [esc(t.area)]
         if t.list == "warten" and t.waiting_for:
             meta.append(f"wartet auf {esc(t.waiting_for)} {self._waited(t.waiting_since)}"
                         if t.waiting_since else f"wartet auf {esc(t.waiting_for)}")
         if t.list == "erledigt" and t.closed:
             meta.append(f"erledigt am {t.closed[8:10]}.{t.closed[5:7]}.{t.closed[:4]}")
-        out = (f'<li class="task"><p class="title">{esc(t.title)}</p>'
-               f'<p class="meta">{" · ".join(meta)}</p>')
+        move = esc(self.url(f"aufgabe/{t.id}/liste"))
+        fields = self._back_fields(back)
+        if t.list == "erledigt":
+            out = '<li class="task"><span class="tick done" aria-hidden="true"><span></span></span>'
+        else:
+            out = (f'<li class="task"><form method="post" action="{move}">{fields}'
+                   '<button class="tick" type="submit" name="ziel" value="erledigt" aria-label="Erledigt">'
+                   "<span></span></button></form>")
+        out += (f'<div class="body"><p class="title">{esc(t.title)}</p>'
+                f'<p class="meta">{" · ".join(meta)}</p>')
         if t.note:
             out += f'<p class="note">{esc(t.note)}</p>'
-        move = self.url(f"aufgabe/{t.id}/liste")
-        buttons = []
-        if t.list != "erledigt":
-            buttons.append('<button class="main" type="submit" name="ziel" value="erledigt">Erledigt</button>')
-        for name in ("eingang", "naechste", "irgendwann", "verworfen"):
-            if name != t.list:
-                buttons.append(f'<button type="submit" name="ziel" value="{name}">{esc(MOVE_LABELS[name])}</button>')
-        area_action = esc(self.url(f"aufgabe/{t.id}/bereich"))
-        for area in self.areas:
-            if area != t.area:
-                buttons.append(f'<button type="submit" formaction="{area_action}" name="bereich" '
-                               f'value="{esc(area)}">→ {esc(area)}</button>')
-        out += (f'<form class="row actions" method="post" action="{esc(move)}">{self._back_fields(back)}'
-                + "".join(buttons) + "</form>")
+        out += '</div><details><summary aria-label="Mehr">⋯</summary><div class="menu"><p>Verschieben nach</p>'
+        chips = [f'<button class="chip" type="submit" name="ziel" value="{name}">{esc(SHORT_NAMES[name])}</button>'
+                 for name in ("eingang", "naechste", "irgendwann") if name != t.list]
+        chips.append('<button class="chip drop" type="submit" name="ziel" value="verworfen">Verwerfen</button>')
+        out += f'<form class="row" method="post" action="{move}">{fields}' + "".join(chips) + "</form>"
         if t.list != "warten":
-            out += (f'<form class="row wait" method="post" action="{esc(move)}">{self._back_fields(back)}'
+            out += (f'<p>Warten auf</p><form class="wait" method="post" action="{move}">{fields}'
                     + self._hidden("ziel", "warten")
                     + '<input type="text" name="person" maxlength="100" autocomplete="off" '
                       'placeholder="Auf wen?" aria-label="Auf wen wird gewartet?">'
-                    + '<button type="submit">Warten auf</button></form>')
-        return out + "</li>"
+                    + '<button class="chip" type="submit">Warten</button></form>')
+        areas = [f'<button class="chip" type="submit" name="bereich" value="{esc(a)}">{esc(a.capitalize())}</button>'
+                 for a in self.areas if a != t.area]
+        if areas:
+            out += (f'<p>Bereich</p><form class="row" method="post" '
+                    f'action="{esc(self.url(f"aufgabe/{t.id}/bereich"))}">{fields}' + "".join(areas) + "</form>")
+        return out + "</div></details></li>"
 
     # -- manifest and icons ------------------------------------------------------------------------------------
 
@@ -376,44 +387,90 @@ class Dashboard:
 
 
 STYLE = """
-:root{color-scheme:light dark;--bg:#f5f5f1;--fg:#1d1d1b;--muted:#66665f;--card:#fff;--line:#d6d6cf;
---accent:#2f5d50;--accent-fg:#fff;--err:#a3271f;--ok:#e6efe9}
-@media (prefers-color-scheme: dark){:root{--bg:#121614;--fg:#ecece8;--muted:#a5a59e;--card:#1e2320;
---line:#3a403c;--accent:#79bfa5;--accent-fg:#0d1f19;--err:#ff8a80;--ok:#1f2e27}}
+:root{color-scheme:light dark;
+--page:#f7f4ee;--card:#fffdf9;--line:rgba(31,27,22,.09);--text:#1f1b16;--text-2:#5f584f;--muted:#8a847a;
+--accent:#2f5d50;--accent-text:#f7f4ee;--accent-soft:rgba(47,93,80,.10);--neg:#dc2626;
+--shadow:0 1px 2px rgba(0,0,0,.05),0 8px 24px rgba(0,0,0,.06)}
+@media (prefers-color-scheme: dark){:root{
+--page:#161513;--card:#1c1a18;--line:rgba(239,233,222,.08);--text:#efe9de;--text-2:#aaa398;--muted:#8a847a;
+--accent:#8fc2ab;--accent-text:#161513;--accent-soft:rgba(143,194,171,.12);--neg:#e5484d;--shadow:none}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
-body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 -apple-system,system-ui,sans-serif}
-main{max-width:40rem;margin:0 auto;padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right))
-32px max(12px,env(safe-area-inset-left))}
+body{margin:0;background:var(--page);color:var(--text);
+font:15px/22px -apple-system,"SF Pro Text",system-ui,sans-serif;font-weight:400}
+main{max-width:40rem;margin:0 auto;padding:max(24px,env(safe-area-inset-top)) 16px 200px}
 p{margin:0}
-.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-input[type=text]{flex:1 1 12rem;min-width:0;width:100%;min-height:44px;font:inherit;font-size:17px;padding:8px 10px;
-border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg)}
-button,.tabs a,.filter a,.pages a,.areas label{min-height:44px;min-width:44px;display:inline-flex;
-align-items:center;justify-content:center}
-button{font:inherit;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);
-color:var(--fg)}
-button.main{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
-fieldset{border:0;margin:8px 0 0;padding:0;min-width:0}
-legend{position:absolute;left:-9999px}
-.areas label{gap:6px;padding:0 8px}
-.flash{margin:12px 0;padding:10px 12px;border-radius:8px;background:var(--ok);overflow-wrap:anywhere}
-.flash.error{color:var(--err);border:1px solid var(--err);background:transparent}
-.flash form{margin-top:8px}
-.tabs{display:flex;flex-wrap:wrap;gap:4px;margin:16px 0 4px;border-bottom:1px solid var(--line)}
-.tabs a{flex:0 0 auto;white-space:nowrap;padding:0 10px;color:var(--fg);text-decoration:none;border-bottom:3px solid transparent}
-.tabs a[aria-current=page]{border-bottom-color:var(--accent);font-weight:600}
-.count{color:var(--muted);margin-left:4px}
-.filter a,.pages a{padding:0 10px;color:var(--accent)}
-.filter a[aria-current=page]{color:var(--fg);font-weight:600;text-decoration:none}
-.tasks{list-style:none;margin:8px 0;padding:0}
-.task{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin:0 0 10px}
-.title{font-weight:600;overflow-wrap:anywhere}
-.meta{color:var(--muted);font-size:14px;margin-top:2px;overflow-wrap:anywhere}
-.note{margin-top:6px;white-space:pre-wrap;overflow-wrap:anywhere}
-.actions,.wait{margin-top:10px}
-.empty{color:var(--muted);margin:16px 0}
-.pages{justify-content:space-between}
+button{font:inherit;color:inherit}
+form{margin:0}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:12px}
+h1{margin:0;font-size:28px;line-height:32px;font-weight:500;letter-spacing:0;overflow-wrap:anywhere}
+h1 .n{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:8px}
+.seg{display:inline-flex;gap:4px;padding:4px;border-radius:10px;background:var(--accent-soft)}
+.seg a{min-height:32px;padding:0 12px;display:inline-flex;align-items:center;border-radius:8px;
+color:var(--text-2);text-decoration:none;font-size:13px;line-height:20px}
+.seg a[aria-current]{background:var(--card);color:var(--text);box-shadow:var(--shadow)}
+.lists{display:flex;gap:8px;overflow-x:auto;margin:16px -16px 0;padding:0 16px 4px;scrollbar-width:none}
+.lists::-webkit-scrollbar{display:none}
+.lists a{flex:0 0 auto;min-height:36px;padding:0 12px;display:inline-flex;align-items:center;gap:8px;
+border-radius:10px;border:1px solid var(--line);color:var(--text-2);text-decoration:none;font-size:14px;white-space:nowrap}
+.lists a span{color:var(--muted);font-variant-numeric:tabular-nums}
+.lists a[aria-current]{border-color:transparent;background:var(--text);color:var(--page)}
+.lists a[aria-current] span{color:inherit;opacity:.7}
+.tasks{list-style:none;margin:24px 0 0;padding:0;border-top:1px solid var(--line)}
+.task{display:grid;grid-template-columns:44px 1fr 44px;gap:4px;align-items:start;padding:8px 0;
+border-bottom:1px solid var(--line)}
+.task>form,.tick.done{grid-column:1}
+.tick{width:44px;height:44px;border:0;background:none;display:grid;place-items:center;padding:0;cursor:pointer}
+.tick span{width:22px;height:22px;border-radius:50%;border:1.5px solid var(--muted);display:block}
+.tick:active span{background:var(--accent-soft);border-color:var(--accent)}
+.tick.done{cursor:default}
+.tick.done span{background:var(--muted);border-color:var(--muted)}
+.body{grid-column:2;min-width:0;padding:10px 0}
+.title{overflow-wrap:anywhere}
+.meta{color:var(--muted);font-size:13px;line-height:20px;margin-top:2px;overflow-wrap:anywhere}
+.note{color:var(--text-2);font-size:14px;line-height:20px;margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere}
+details{position:relative;grid-column:3}
+details[open]{grid-column:2/4}
+summary{list-style:none;width:44px;height:44px;display:grid;place-items:center;color:var(--muted);cursor:pointer;
+border-radius:10px}
+summary::-webkit-details-marker{display:none}
+details[open] summary{margin-left:auto;background:var(--accent-soft);color:var(--text)}
+.menu{margin:4px 0 8px;padding:12px;border-radius:12px;background:var(--card);
+border:1px solid var(--line);box-shadow:var(--shadow)}
+.menu p{font-size:12px;line-height:16px;color:var(--muted);margin:0 0 8px}
+.menu .row{display:flex;flex-wrap:wrap;gap:8px}
+.menu form+p{margin-top:12px}
+.chip{min-height:36px;padding:0 12px;border-radius:8px;border:1px solid var(--line);background:none;font-size:14px}
+.chip.drop{color:var(--neg)}
+.wait{display:flex;gap:8px}
+.wait input{flex:1;min-width:0}
+.empty{margin:48px 0;text-align:center;color:var(--muted)}
+.pages{display:flex;justify-content:space-between;align-items:center;margin-top:16px;color:var(--muted)}
+.pages a{min-height:44px;display:inline-flex;align-items:center;padding:0 12px;color:var(--text-2)}
+.dock{position:fixed;left:0;right:0;bottom:0;background:var(--page);border-top:1px solid var(--line);
+padding:12px 16px max(12px,env(safe-area-inset-bottom))}
+.dock .in{max-width:40rem;margin:0 auto}
+.flash{margin:0 0 12px;padding:8px 12px;border-radius:10px;background:var(--accent-soft);font-size:14px;line-height:20px;
+display:flex;align-items:center;justify-content:space-between;gap:12px}
+.flash p{overflow-wrap:anywhere;min-width:0}
+.flash.error{background:none;border:1px solid var(--neg);color:var(--neg)}
+.flash button{min-height:32px;padding:0 12px;border-radius:8px;border:0;background:var(--card);font-size:14px;
+white-space:nowrap}
+.compose{display:flex;gap:8px}
+input[type=text]{min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--line);background:var(--card);
+color:var(--text);font:inherit;font-size:17px}
+.compose input{flex:1;min-width:0}
+.primary{min-height:44px;padding:0 16px;border-radius:10px;border:0;background:var(--accent);color:var(--accent-text);
+font-weight:500}
+fieldset.areas{border:0;margin:8px 0 0;padding:0;min-width:0}
+.areas{display:flex;gap:4px;margin-top:8px}
+.areas label{position:relative;min-height:32px;padding:0 12px;display:inline-flex;align-items:center;border-radius:8px;
+font-size:13px;color:var(--text-2);cursor:pointer}
+.areas input{position:absolute;opacity:0;pointer-events:none}
+.areas input:checked+span{color:var(--text)}
+.areas label:has(input:checked){background:var(--accent-soft)}
+.areas label:has(input:focus-visible){outline:2px solid var(--text)}
 """.replace("\n", "")
 
 

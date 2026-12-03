@@ -145,7 +145,7 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn("config error: cannot read config.toml", err)
 
     def test_version_of_this_release(self):
-        self.assertEqual(__version__, "0.4.2")
+        self.assertEqual(__version__, "0.5.0")
 
     def test_serve_marks_the_running_release_and_listens_on_the_configured_port(self):
         with tempfile.TemporaryDirectory() as d:
