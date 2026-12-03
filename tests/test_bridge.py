@@ -88,6 +88,24 @@ class BridgeTestCase(unittest.TestCase):
 
 
 class HttpTests(BridgeTestCase):
+    def test_header_lines_have_no_trailing_whitespace(self):
+        # h11 (the HTTP library behind Hermes' MCP client) refuses a header value that ends in a space, and the
+        # stdlib's default Server header did exactly that.
+        for kwargs in ({}, {"token": "wrong"}, {"method": "GET", "path": "/digest/morning"}):
+            with self.subTest(**kwargs):
+                body = rpc("ping") if "method" not in kwargs else b""
+                h = {"Host": "127.0.0.1:8773", "Authorization": f"Bearer {kwargs.get('token', TOKEN)}",
+                     "Content-Length": str(len(json.dumps(body).encode()) if body else 0)}
+                payload = json.dumps(body).encode() if body else b""
+                raw = (f"{kwargs.get('method', 'POST')} {kwargs.get('path', '/mcp')} HTTP/1.1\r\n".encode()
+                       + "".join(f"{k}: {v}\r\n" for k, v in h.items()).encode() + b"\r\n" + payload)
+                conn = FakeConnection(raw)
+                self.handler(conn, ("127.0.0.1", 50000), object())
+                head = bytes(conn.sent).partition(b"\r\n\r\n")[0].split(b"\r\n")
+                self.assertIn(b"Server: merlin-desk", head)
+                for line in head[1:]:
+                    self.assertEqual(line, line.rstrip(), line)
+
     def test_token(self):
         for token in (None, "wrong", TOKEN + "x", "", OTHER[:-1]):
             with self.subTest(token=token):
