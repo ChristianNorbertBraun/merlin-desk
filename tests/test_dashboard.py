@@ -263,7 +263,7 @@ class AccessTests(DashboardTestCase):
         self.assertBare(self.http("HEAD", f"/{TOKEN}/"), 405)
         self.assertBare(self.post("neu", {"titel": "x"}, **{"Content-Length": None}), 411)
         self.assertBare(self.post("neu", {"titel": "x"}, **{"Content-Length": "-1"}), 400)
-        self.assertBare(self.http("POST", f"/{TOKEN}/neu", b"titel=" + b"x" * 17_000), 413)
+        self.assertBare(self.http("POST", f"/{TOKEN}/neu", b"titel=" + b"x" * 33_000), 413)
         self.assertBare(self.http("POST", f"/{TOKEN}/neu", b"titel=x", {"Content-Length": "20"}), 400)
         self.assertBare(self.post("neu", {"titel": "x"}, **{"Content-Type": "text/plain"}), 415)
         self.assertBare(self.http("POST", f"/{TOKEN}/neu", b"titel=%ff"), 400)
@@ -764,8 +764,8 @@ class LayoutTests(DashboardTestCase):
                     if f is not outside[0]:
                         self.assertIn(menu, p.nodes[f["node"]]["parents"])
                 captions = [p.nodes[i]["text"] for i in p.find("p", inside=menu)]
-                expected = ["Verschieben nach", "Bereich"] if liste == "warten" else \
-                    ["Verschieben nach", "Warten auf", "Bereich"]
+                expected = ["Verschieben nach", "Bereich", "Bearbeiten"] if liste == "warten" else \
+                    ["Verschieben nach", "Warten auf", "Bereich", "Bearbeiten"]
                 self.assertEqual(captions, expected)
                 body, = p.find("div", "body", inside=row)
                 self.assertEqual([c for n in p.find("p", inside=body) for c in p.nodes[n]["class"]][:2],
@@ -1071,6 +1071,66 @@ class ThreadTests(DashboardTestCase):
         notes = sorted(self.follow(r).text for r in results)
         self.assertEqual(sum("schon da: #1 Brille abholen (Eingang)" in n for n in notes), 1)
         self.assertEqual(sum("Angelegt in Eingang: Brille abholen" in n for n in notes), 1)
+
+
+
+class EditTests(DashboardTestCase):
+    """Changing the title and the description from the "⋯" menu; addresses in a description become links."""
+
+    def edit_form(self, p: Html, task_id: int) -> dict:
+        form, = [f for f in p.forms if f["action"] == f"/{TOKEN}/aufgabe/{task_id}/text"]
+        return form
+
+    def test_the_menu_holds_the_title_and_the_description(self):
+        task = self.add("Brille <abholen>", note="Optiker \"Müller\"")
+        p = self.page()
+        form = self.edit_form(p, task.id)
+        self.assertEqual(form["fields"]["titel"], "Brille <abholen>")
+        area, = [i for i in p.find("textarea") if p.nodes[form["node"]] and form["node"] in p.nodes[i]["parents"]]
+        self.assertEqual(p.nodes[area]["text"], 'Optiker "Müller"')
+        self.assertEqual(p.nodes[area]["attrs"]["maxlength"], "2000")
+        self.assertIn("Speichern", [b["label"] for b in form["buttons"]])
+
+    def test_saving_changes_title_and_description_and_records_it(self):
+        task = self.add("Brille abholen")
+        p = self.follow(self.post(f"aufgabe/{task.id}/text", {
+            "titel": "Brille beim Optiker abholen", "notiz": "Zeile 1\r\nhttps://example.com/b", "zurueck_liste": "eingang"}))
+        saved = self.store.get(task.id)
+        self.assertEqual((saved.title, saved.note), ("Brille beim Optiker abholen", "Zeile 1\nhttps://example.com/b"))
+        self.assertIn("„Brille beim Optiker abholen“ gespeichert", p.text)
+        self.assertEqual({e.field for e in self.store.history(task.id) if e.source == "dashboard"}, {"title", "note"})
+        self.follow(self.post(f"aufgabe/{task.id}/text", {"titel": "Brille beim Optiker abholen", "notiz": ""}))
+        self.assertIsNone(self.store.get(task.id).note)  # an empty description removes it
+
+    def test_a_title_like_another_open_task_asks_first(self):
+        self.add("Steuer machen")
+        task = self.add("Brille abholen")
+        p = self.follow(self.post(f"aufgabe/{task.id}/text", {"titel": "Steuer machen!", "notiz": "bis Mai"}))
+        self.assertIn("schon da: #1 Steuer machen", p.text)
+        self.assertEqual(self.store.get(task.id).title, "Brille abholen")
+        p = self.follow(self.submit(p, "Trotzdem speichern"))
+        self.assertEqual((self.store.get(task.id).title, self.store.get(task.id).note), ("Steuer machen!", "bis Mai"))
+
+    def test_refusals_come_back_as_a_note(self):
+        task = self.add("Brille abholen")
+        for fields, text in (({"titel": "", "notiz": ""}, "Titel"), ({"titel": "Brille abholen", "notiz": "x" * 2001},
+                             "zu lang"), ({"titel": "Brille abholen", "notiz": ""}, "Nichts geändert")):
+            with self.subTest(fields=list(fields)):
+                self.assertIn(text, self.follow(self.post(f"aufgabe/{task.id}/text", fields)).text)
+        self.assertEqual(self.post("aufgabe/x/text", {"titel": "a"}).status, 404)
+
+    def test_addresses_in_a_description_become_safe_links(self):
+        self.add("Lesen", note='Siehe https://example.com/a?b=1&c=2. Und "javascript:alert(1)" '
+                               'oder https://x.example/<b>bold</b> (http://y.example/p)')
+        p = self.page()
+        links = [p.nodes[i]["attrs"] for i in p.find("a") if "note" in {c for j in p.nodes[i]["parents"]
+                                                                        for c in p.nodes[j]["class"]}]
+        self.assertEqual([a["href"] for a in links],
+                         ["https://example.com/a?b=1&c=2", "https://x.example/", "http://y.example/p"])
+        for a in links:
+            self.assertEqual((a["target"], a["rel"]), ("_blank", "noopener noreferrer"))
+        self.assertEqual(p.find("b"), [])  # the rest stays text
+        self.assertIn("javascript:alert(1)", p.text)
 
 
 if __name__ == "__main__":

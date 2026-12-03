@@ -77,7 +77,7 @@ the port and the clients it found.
 differ from the MCP port, and a busy port stops the service with a config error). One page per list (Eingang,
 Nächste Schritte, Warten auf, Irgendwann/Vielleicht, and Erledigt of the last 30 days) with counts, a filter by area,
 a capture bar at the bottom edge that captures into Eingang (the area rules decide unless the owner picks an area),
-and per task a round tick that marks it done plus a "⋯" menu to move it, wait on someone or switch its area. A likely duplicate is shown as "schon da: …"
+and per task a round tick that marks it done plus a "⋯" menu to move it, wait on someone, switch its area or edit its title and description (addresses in a description become links that open in a new tab without a referrer). A likely duplicate is shown as "schon da: …"
 with a button to add it anyway. After a task is ticked off or dropped (Verwerfen) the page offers "Rückgängig" for
 15 minutes, which puts it back where it was (in Warten auf with the same person and date). Nothing is deleted.
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 import hmac
 import html
 import json
+import re
 import secrets
 import struct
 import sys
@@ -38,7 +39,7 @@ SOURCE = "dashboard"
 TABS = ("eingang", "naechste", "warten", "irgendwann", "erledigt")
 DONE_DAYS = 30
 PAGE_SIZE = 20
-MAX_BODY = 16_000
+MAX_BODY = 32_000  # a 2000-character description, percent-encoded, fits
 MAX_FIELDS = 20
 MAX_PAGE = 10_000
 NOTE_TTL = timedelta(minutes=15)
@@ -71,6 +72,22 @@ CLOSED_WORDS = {"erledigt": "erledigt", "verworfen": "verworfen"}
 def esc(value: object) -> str:
     """Every dynamic value goes into the page through this, as text or as a double-quoted attribute value."""
     return html.escape(str(value), quote=True)
+
+
+_URL = re.compile(r"https?://[^\s<>\"'()\[\]]+")
+
+
+def linkify(text: str) -> str:
+    """A description as HTML: escaped text, with http(s) addresses as links that open in a new tab and send no
+    referrer (the page address holds the secret token). Every part goes through `esc()`."""
+    out, last = [], 0
+    for m in _URL.finditer(text):
+        url = m.group(0).rstrip(".,;:!?")
+        out.append(esc(text[last:m.start()]))
+        out.append(f'<a href="{esc(url)}" target="_blank" rel="noopener noreferrer">{esc(url)}</a>')
+        last = m.start() + len(url)
+    out.append(esc(text[last:]))
+    return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -240,6 +257,17 @@ class Dashboard:
                         leaving=before, leaving_to=task.list, leaving_page=self.back_from(fields).page)
         return Note(f"„{task.title}“ steht jetzt in {LIST_NAMES[task.list]}")
 
+    def post_text(self, task_id: int, fields: dict[str, str]) -> Note:
+        """Change the title and the description; an empty description removes it."""
+        title, note = fields.get("titel", ""), fields.get("notiz", "").replace("\r\n", "\n")
+        r = self.store.change(task_id, title=title, note=note, source=SOURCE, force=fields.get("trotzdem") == "1")
+        if r.duplicate_of is not None:
+            d = r.duplicate_of
+            again = Action("Trotzdem speichern", f"aufgabe/{task_id}/text",
+                           (("titel", title), ("notiz", note), ("trotzdem", "1")))
+            return Note(f"schon da: #{d.id} {d.title} ({LIST_NAMES[d.list]})", error=True, action=again)
+        return Note(f"„{r.task.title}“ gespeichert")
+
     def post_area(self, task_id: int, fields: dict[str, str]) -> Note:
         r = self.store.change(task_id, area=fields.get("bereich", ""), source=SOURCE)
         return Note(f"„{r.task.title}“ ist jetzt {r.task.area}")
@@ -396,7 +424,7 @@ class Dashboard:
         out += (f'<div class="body"><p class="title">{esc(t.title)}</p>'
                 f'<p class="meta">{" · ".join(meta)}</p>')
         if t.note:
-            out += f'<p class="note">{esc(t.note)}</p>'
+            out += f'<p class="note">{linkify(t.note)}</p>'
         out += '</div><details><summary aria-label="Mehr">⋯</summary><div class="menu"><p>Verschieben nach</p>'
         chips = [f'<button class="chip" type="submit" name="ziel" value="{name}">{esc(SHORT_NAMES[name])}</button>'
                  for name in ("eingang", "naechste", "irgendwann") if name != t.list]
@@ -413,6 +441,12 @@ class Dashboard:
         if areas:
             out += (f'<p>Bereich</p><form class="row" method="post" '
                     f'action="{esc(self.url(f"aufgabe/{t.id}/bereich"))}">{fields}' + "".join(areas) + "</form>")
+        out += (f'<p>Bearbeiten</p><form class="edit" method="post" action="{esc(self.url(f"aufgabe/{t.id}/text"))}">'
+                f'{fields}<input type="text" name="titel" value="{esc(t.title)}" required maxlength="200" '
+                'autocomplete="off" aria-label="Titel">'
+                '<textarea name="notiz" maxlength="2000" rows="3" placeholder="Beschreibung, Links …" '
+                f'aria-label="Beschreibung">{esc(t.note or "")}</textarea>'
+                '<button class="chip" type="submit">Speichern</button></form>')
         return out + "</div></details></li>"
 
     # -- manifest and icons ------------------------------------------------------------------------------------
@@ -496,6 +530,10 @@ border:1px solid var(--line);box-shadow:var(--shadow)}
 .chip.drop{color:var(--neg)}
 .wait{display:flex;flex-wrap:wrap;gap:8px}
 .wait input{flex:1 1 180px;min-width:0}
+.edit{display:flex;flex-direction:column;gap:8px}
+.edit textarea{min-height:88px;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);font:inherit;font-size:16px;resize:vertical}
+.edit button{align-self:flex-start}
+.note a{color:var(--accent);overflow-wrap:anywhere}
 .empty{margin:48px 0;text-align:center;color:var(--muted)}
 .pages{display:flex;justify-content:space-between;align-items:center;margin-top:16px;color:var(--muted)}
 .pages a{min-height:44px;display:inline-flex;align-items:center;padding:0 12px;color:var(--text-2)}
@@ -644,8 +682,9 @@ def route(rest: list[str]) -> Route | None:
     if rest == ["neu"]:
         return Route("POST", "neu", "add")
     if (len(rest) == 3 and rest[0] == "aufgabe" and rest[1].isascii() and rest[1].isdigit()
-            and len(rest[1]) <= 18 and rest[2] in ("liste", "bereich")):
-        return Route("POST", "verschieben" if rest[2] == "liste" else "bereich", rest[2], int(rest[1]))
+            and len(rest[1]) <= 18 and rest[2] in ("liste", "bereich", "text")):
+        return Route("POST", {"liste": "verschieben", "bereich": "bereich", "text": "text"}[rest[2]], rest[2],
+                     int(rest[1]))
     return None
 
 
@@ -777,6 +816,8 @@ def make_handler(dashboard: Dashboard) -> type[BaseHTTPRequestHandler]:
                     note = dashboard.post_add(fields)
                 elif r.kind == "liste":
                     note = dashboard.post_move(r.arg, fields)
+                elif r.kind == "text":
+                    note = dashboard.post_text(r.arg, fields)
                 else:
                     note = dashboard.post_area(r.arg, fields)
             except StoreError as e:
