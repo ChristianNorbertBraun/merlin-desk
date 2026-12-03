@@ -630,7 +630,7 @@ class AppTests(DashboardTestCase):
         self.assertIn("min-height:44px", text)
         self.assertIn("overflow-wrap:anywhere", text)
         style = re.search(r"<style>(.*)</style>", text, re.S).group(1)
-        for value in re.findall(r"width:\s*(\d+)px", style):
+        for value in re.findall(r"width:\s*(\d+)px", re.sub(r"@media \([^)]*\)", "", style)):
             self.assertLessEqual(int(value), 375)
         self.assertNotIn(" style=", text)
 
@@ -649,7 +649,7 @@ class AppTests(DashboardTestCase):
         style = re.search(r"<style>(.*)</style>", text, re.S).group(1)
         self.assertEqual(set(re.findall(r"font-weight:\s*([^;}]+)", style)), {"400", "500"})
         self.assertNotIn("bold", style)
-        widths = re.findall(r"(?<![-\w])(?:min-|max-)?width:\s*(\d+)px", style)
+        widths = re.findall(r"(?<![-\w])(?:min-|max-)?width:\s*(\d+)px", re.sub(r"@media \([^)]*\)", "", style))
         self.assertTrue(widths)
         for value in widths:
             self.assertLessEqual(int(value), 375)
@@ -957,6 +957,19 @@ class MotionTests(DashboardTestCase):
         p = self.page("warten")
         form, _ = p.form_with("Erfassen")
         self.assertEqual(form["fields"]["zurueck_liste"], "eingang")  # new tasks go to the Eingang: so does the page
+
+    def test_a_board_on_wide_screens(self):
+        # On a desktop the lists stand side by side as columns (like a board); the page scrolls sideways when they
+        # do not fit, and the chips are not needed. Phones keep the swipeable pager.
+        style = re.search(r"<style>(.*)</style>", self.get().body.decode(), re.S).group(1)
+        board = re.search(r"@media \(min-width:900px\)\{(.*?\})\}", style, re.S).group(1)
+        self.assertIn(".lists{display:none}", board)
+        self.assertIn("scroll-snap-type:none", board)
+        self.assertIn("flex:1 0 260px", board)
+        self.assertIn("scrollbar-width:thin", board)  # with a mouse the board must show it can scroll
+        self.assertIn("max-width:none", board)  # main may use the whole width
+        self.assertNotIn("overflow-x:hidden", board)
+        self.assertIn("overflow-x:auto", css_rules(self.get().body.decode())[".pager"])
 
     def test_the_motion_css(self):
         text = self.get().body.decode()

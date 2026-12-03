@@ -560,6 +560,17 @@ main{timeline-scope:--pager}
 @keyframes chip3{0%,37%{background-color:transparent;color:var(--text-2);border-color:var(--line)}38%,62%{background-color:var(--text);color:var(--page);border-color:transparent}63%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
 @keyframes chip4{0%,62%{background-color:transparent;color:var(--text-2);border-color:var(--line)}63%,87%{background-color:var(--text);color:var(--page);border-color:transparent}88%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
 @keyframes chip5{0%,87%{background-color:transparent;color:var(--text-2);border-color:var(--line)}88%,100%{background-color:var(--text);color:var(--page);border-color:transparent}}
+@media (min-width:900px){
+main{max-width:none;padding:24px 24px 0}
+.lists{display:none}
+.pager{scroll-snap-type:none;gap:16px;margin:0;min-height:0;padding-bottom:160px;align-items:flex-start;scrollbar-width:thin}
+.pager::-webkit-scrollbar{display:block;height:8px}
+.panel{flex:1 0 260px;max-width:360px;padding:16px;border:1px solid var(--line);border-radius:14px;
+background:var(--card);scroll-snap-align:none;scroll-margin-top:0}
+.panel h2{font-size:20px;line-height:28px}
+.panel .tasks{margin-top:16px}
+.panel .empty{margin:24px 0}
+}
 @media (prefers-reduced-motion:reduce){*:not(.lists a){animation:none!important;transition:none!important}
 .lists a{transition:none!important}.leaving{display:none}}
 @media (prefers-reduced-motion:reduce){::view-transition-group(*),::view-transition-old(*),::view-transition-new(*)
