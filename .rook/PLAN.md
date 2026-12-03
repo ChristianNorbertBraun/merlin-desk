@@ -72,7 +72,11 @@ Markdown copy. Raise the version to 0.4.0.
   - Each area is read with `store.list("naechste", area=a, order="oldest", limit=50)`.
   - The heading is the area name capitalised (`Privat:`). An unconfigured area is shown under its own name.
     Nothing fails on it.
-- **Length budget**: a helper `fit(head, sections, tail, limit=4096)`.
+- **Message budget**: a module constant `MESSAGE_LIMIT = 3800`. Its comment says why: Telegram allows 4096
+  UTF-16 units per message, and Hermes cron (default `cron.wrap_response`) adds a header with the job name and
+  a footer line around the script's output, so the digest itself must leave room for that wrapper. The number
+  4096 appears only in this comment, nowhere else in the code.
+- **Length budget**: a helper `fit(head, sections, tail, limit=MESSAGE_LIMIT)`.
   - Each section is a heading plus item lines plus the total.
   - The helper reserves the head, the tail, and every later section's minimum (its heading and a
     "+N weitere" line).
@@ -107,7 +111,7 @@ Markdown copy. Raise the version to 0.4.0.
   - Markdown-special characters in titles and names are backslash-escaped, so a title cannot add headings or
     links.
   - Verworfen and notes are not included.
-  - Interpretation: the 4096 limit is for messages. The Markdown file is a complete copy and is not cut. The
+  - Interpretation: the message limit is for messages. The Markdown file is a complete copy and is not cut. The
     PR description will say so.
 - The module never receives the dashboard token or any URL. No text contains a link.
 
@@ -155,16 +159,20 @@ Markdown copy. Raise the version to 0.4.0.
   - Any exception, including a bad config, a bad file name or HTTP errors: print exactly the one German line
     to stdout and return 1. No details, no token.
 - `examples/desk-digest.toml`: commented example config.
-- The README explains installing it as `desk-morning.py`, `desk-evening.py`, `desk-weekly.py` and
-  `desk-markdown.py` (copies or symlinks).
+- The README says to copy `examples/desk-digest.py` four times into `~/.hermes/scripts/` as
+  `desk-morning.py`, `desk-evening.py`, `desk-weekly.py` and `desk-markdown.py`, each with mode 700
+  (for example `install -m 700 examples/desk-digest.py ~/.hermes/scripts/desk-morning.py`). It says not to
+  symlink them: Hermes runs `--script` files only from `~/.hermes/scripts/` and refuses links that point out
+  of it.
 
 ### 6. Version and docs
 
 - `merlin_desk/version.py`: `__version__ = "0.4.0"`.
 - `tests/test_updater.py:148`: expect `0.4.0`.
 - README:
-  - A "Digests" section with the routes, the script, its config, and the Sunday note (Hermes runs weekly
-    instead of evening).
+  - A "Digests" section with the routes, the script, its config, the copy-not-symlink install (step 5),
+    the Sunday note (Hermes runs weekly instead of evening), and why digests stay below `MESSAGE_LIMIT`
+    (room for Hermes' header and footer).
   - Update the `serve` paragraph.
 
 ## Tests
@@ -191,12 +199,13 @@ real home.
     - Verworfen is absent.
     - The escaping of a title like `# [x](http://a)`.
   - **Limit**: 500 tasks with 200-character titles spread across `naechste`, `eingang`, `warten` and
-    `irgendwann`. Each of morning, evening and weekly is ≤ 4096 UTF-16 units and ends its truncated sections
-    with the correct `+N weitere`. Repeat with emoji titles.
+    `irgendwann`. Each of morning, evening and weekly is ≤ `digest.MESSAGE_LIMIT` UTF-16 units and ends its
+    truncated sections with the correct `+N weitere`. Repeat with emoji titles. The tests import the constant
+    instead of repeating a number, and `fit` has no other default.
   - **Unconfigured area**: tasks are added under `beruflich`, then the store is reopened with
     `AreaConfig(("privat",), "privat")`. The morning digest shows a `Beruflich` group and nothing raises.
   - **Two threads**: one thread adds and moves tasks in a loop while another builds all four digests in a loop
-    on the same `Store`. Neither raises, every message digest stays ≤ 4096, and the final counts match.
+    on the same `Store`. Neither raises, every message digest stays ≤ `MESSAGE_LIMIT`, and the final counts match.
 - `tests/test_bridge.py`:
   - `setUp` passes `clock`.
   - Each `GET /digest/<kind>` with either client token returns 200, `text/plain; charset=utf-8` and the same
