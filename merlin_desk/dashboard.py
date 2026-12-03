@@ -355,7 +355,7 @@ class Dashboard:
         for name in TABS:
             mark = ' class="here"' if name == here else ""  # no backslash in f-string expressions: Python 3.11
             links.append(f'<a href="#l-{name}"{mark}>{esc(SHORT_NAMES[name])} <span>{counts[name]}</span></a>')
-        return '<nav class="lists" aria-label="Listen">' + "".join(links) + "</nav>"
+        return '<nav class="lists" aria-label="Listen"><div class="track">' + "".join(links) + "</div></nav>"
 
     def _filter(self, back: Back) -> str:
         links = []
@@ -444,7 +444,7 @@ STYLE = """
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--page);color:var(--text);
 font:15px/22px -apple-system,"SF Pro Text",system-ui,sans-serif;font-weight:400}
-main{max-width:40rem;margin:0 auto;padding:max(16px,env(safe-area-inset-top)) 16px 200px}
+main{max-width:40rem;margin:0 auto;padding:max(16px,env(safe-area-inset-top)) 16px 0}
 p{margin:0}
 button{font:inherit;color:inherit;transition:transform 120ms var(--ease),background-color 150ms var(--ease),color 150ms var(--ease)}
 button:active{transform:scale(.97)}
@@ -457,16 +457,17 @@ h2 .n{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:8px}
 .seg a{min-height:32px;padding:0 12px;display:inline-flex;align-items:center;border-radius:8px;
 color:var(--text-2);text-decoration:none;font-size:13px;line-height:20px;transition:background-color 150ms var(--ease),color 150ms var(--ease)}
 .seg a[aria-current]{background:var(--card);color:var(--text);box-shadow:var(--shadow)}
-.lists{position:sticky;top:0;z-index:2;display:flex;gap:8px;overflow-x:auto;margin:0 -16px;padding:8px 16px;background:var(--page);scrollbar-width:none;view-transition-name:lists}
+.lists{position:sticky;top:0;z-index:2;overflow-x:auto;margin:0 -16px;padding:8px 16px;background:var(--page);scrollbar-width:none;view-transition-name:lists}
 .lists::-webkit-scrollbar{display:none}
 .lists a{flex:0 0 auto;min-height:36px;padding:0 12px;display:inline-flex;align-items:center;gap:8px;
 border-radius:10px;border:1px solid var(--line);color:var(--text-2);text-decoration:none;font-size:14px;white-space:nowrap}
 .lists a span{color:var(--muted);font-variant-numeric:tabular-nums}
 .lists a span{transition:color 150ms var(--ease)}
+.track{display:flex;gap:8px;width:max-content}
 .lists a.here{background:var(--text);color:var(--page);border-color:transparent}
-.pager{display:flex;align-items:flex-start;overflow-x:auto;scroll-snap-type:x mandatory;overscroll-behavior-x:contain;margin:0 -16px;scrollbar-width:none}
+.pager{display:flex;align-items:stretch;min-height:calc(100dvh - 52px - max(16px,env(safe-area-inset-top)));overflow-x:auto;scroll-snap-type:x mandatory;overscroll-behavior-x:contain;margin:0 -16px;scrollbar-width:none}
 .pager::-webkit-scrollbar{display:none}
-.panel{flex:0 0 100%;min-width:0;padding:16px 16px 0;scroll-snap-align:start;scroll-snap-stop:always;scroll-margin-top:56px}
+.panel{flex:0 0 100%;min-width:0;padding:16px 16px 200px;scroll-snap-align:start;scroll-snap-stop:always;scroll-margin-top:56px}
 .tasks{list-style:none;margin:24px 0 0;padding:0;border-top:1px solid var(--line)}
 .task{display:grid;grid-template-columns:44px 1fr 44px;gap:4px;align-items:start;padding:8px 0;
 border-bottom:1px solid var(--line)}
@@ -544,6 +545,8 @@ border-color:var(--accent)}}
 @supports (animation-timeline:scroll()){
 main{timeline-scope:--pager}
 .pager{scroll-timeline:--pager x}
+.lists{overflow:hidden;container-type:inline-size}
+.track{animation:track linear both;animation-timeline:--pager}
 .lists a{animation-duration:1ms;animation-timing-function:linear;animation-fill-mode:both;animation-timeline:--pager}
 .lists a:nth-child(1){animation-name:chip1}
 .lists a:nth-child(2){animation-name:chip2}
@@ -551,6 +554,7 @@ main{timeline-scope:--pager}
 .lists a:nth-child(4){animation-name:chip4}
 .lists a:nth-child(5){animation-name:chip5}
 }
+@keyframes track{to{transform:translateX(min(0px,calc(100cqw - 100%)))}}
 @keyframes chip1{0%,12%{background-color:var(--text);color:var(--page);border-color:transparent}13%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
 @keyframes chip2{0%,12%{background-color:transparent;color:var(--text-2);border-color:var(--line)}13%,37%{background-color:var(--text);color:var(--page);border-color:transparent}38%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
 @keyframes chip3{0%,37%{background-color:transparent;color:var(--text-2);border-color:var(--line)}38%,62%{background-color:var(--text);color:var(--page);border-color:transparent}63%,100%{background-color:transparent;color:var(--text-2);border-color:var(--line)}}
