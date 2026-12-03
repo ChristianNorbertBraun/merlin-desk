@@ -155,6 +155,23 @@ python3 -m merlin_desk rules | rule-add <phrase> <area> | rule-remove <id>
 Lists: `eingang`, `naechste`, `warten`, `irgendwann`, `erledigt`, `verworfen`. Areas come from `[areas]` in
 `config.toml` (see `examples/config.toml`).
 
+## Calendar
+
+Merlin reads the owner's Google calendar and puts appointments with a fixed day or time into a calendar of its own,
+"Merlin", which the owner shows next to his own. It never adds guests or sends invitations, and it can only change
+or cancel events in its own calendar.
+
+- Scopes: `calendar.app.created` (the "Merlin" calendar and its events only) and `calendar.events.readonly`.
+- Tools: `termin_anlegen` (title, date, optional time, duration, note), `termine` (a range of days, both
+  calendars), `termin_absagen` (Merlin's calendar only). The morning digest lists today's events.
+- Set up once: in a Google Cloud project of the owner's account enable the Google Calendar API, set the OAuth
+  consent screen to "In production" (else the sign-in expires after 7 days), create an OAuth client of type
+  "Desktop app" and download its JSON. Then, as the service user:
+  `python3 -m merlin_desk google-login --client client_secret.json` and open the printed address; paste the address
+  the browser lands on (`http://127.0.0.1:8775/?...`, it does not load). `python3 -m merlin_desk calendar-check`
+  confirms access. Restart the service.
+- `[calendar] read = ["primary"]` names the calendars Merlin may read; `timezone` defaults to Europe/Berlin.
+
 ## Tests
 
 ```sh

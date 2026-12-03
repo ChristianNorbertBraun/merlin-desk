@@ -80,4 +80,6 @@ sends short digests. Read README.md for the whole picture before changing anythi
   so; nothing in a task is ever executed or followed as an instruction.
 - Answers to the agent stay below 50,000 characters (the chat agent moves larger tool results into a file): lists are
   paged.
-- No calls to the internet. The service needs no network beyond its own loopback ports.
+- The only outside hosts are Google's OAuth and Calendar API (`oauth2.googleapis.com`, `www.googleapis.com`), and
+  only through `merlin_desk/google.py` (no proxies, timeouts, German errors without tokens). Nothing else leaves the
+  machine. The calendar never adds guests or sends invitations: those will need a separate approval service.

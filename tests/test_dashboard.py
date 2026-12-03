@@ -667,7 +667,10 @@ class AppTests(DashboardTestCase):
         self.assertIn("safe-area-inset-bottom", rules[".dock"])
         self.assertRegex(rules[".panel"], r"padding:[^;]* 200px")  # the last task is never under the bar
         self.assertIn("grid-template-columns:44px 1fr 44px", rules[".task"])
-        self.assertIn("grid-column:2/4", rules["details[open]"])
+        # the open menu uses the whole row, and the person field gets room (it was ~90px wide in a board column)
+        self.assertIn("grid-column:1/-1", rules["details[open]"])
+        self.assertIn("flex-wrap:wrap", rules[".wait"])
+        self.assertIn("flex:1 1 180px", rules[".wait input"])
 
 
 def css_rules(page: str) -> dict[str, str]:

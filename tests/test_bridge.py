@@ -208,7 +208,7 @@ class HttpTests(BridgeTestCase):
         self.assertEqual(set(tools), {
             "aufgaben_liste", "aufgaben_anlegen", "aufgabe_verschieben", "aufgabe_aendern", "aufgaben_finden",
             "bereich_regel_anlegen", "bereich_regeln", "bereich_regel_entfernen", "desk_update_check",
-            "desk_update_apply"})
+            "desk_update_apply", "termin_anlegen", "termine", "termin_absagen"})
         for name, t in tools.items():
             with self.subTest(name=name):
                 self.assertGreater(len(t["description"]), 30)

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from .store import LIST_NAMES, MAX_LIMIT, OPEN_LISTS, STAMP, Store, Task
+from .google import GoogleError
 
 KINDS = ("morning", "evening", "weekly", "markdown")
 
@@ -85,9 +86,10 @@ def md(text: str) -> str:
 
 
 class Digests:
-    def __init__(self, store: Store, clock: Callable[[], datetime]):
+    def __init__(self, store: Store, clock: Callable[[], datetime], calendar=None):
         self.store = store
         self.clock = clock
+        self.calendar = calendar  # merlin_desk.calendar.Calendar or None: today's events in the morning
 
     def build(self, kind: str) -> str:
         if kind not in KINDS:
@@ -121,18 +123,36 @@ class Digests:
     def morning(self) -> str:
         head = [f"Guten Morgen! Heute ist {WEEKDAYS[self.clock().weekday()]}."]
         sections = []
+        today = self._today()
+        if today is not None:
+            sections.append(today)
         for area in self._areas("naechste"):
             page = self.store.list("naechste", area=area, order="oldest", limit=MAX_LIMIT)
             if page.total:
                 sections.append(Section(("", f"{area[:1].upper()}{area[1:]}:"),
                                         tuple(self._line(t, area=False) for t in page.items), page.total))
-        if sections:
-            head += ["", "Deine nächsten Schritte:"]
+        if len(sections) > (1 if today is not None else 0):
+            sections.insert(1 if today is not None else 0, Section(("", "Deine nächsten Schritte:"), (), 0))
         else:
             head += ["", "Keine nächsten Schritte – ein guter Moment, den Eingang zu sortieren."]
         counts = self.store.counts()
         tail = ["", f"Eingang: {counts['eingang']} zu sortieren · Warten auf: {counts['warten']}"]
         return fit(head, sections, tail)
+
+    def _today(self) -> Section | None:
+        """Today's events from Merlin's and the owner's calendars, or None without a calendar."""
+        if self.calendar is None:
+            return None
+        day = self.calendar.clock().date()
+        try:
+            events = self.calendar.events(day, day)
+        except GoogleError:
+            return Section(("", "Kalender:"), ("• gerade nicht erreichbar",), 1)
+        if not events:
+            return Section(("", "Heute keine Termine."), (), 0)
+        lines = tuple(f"• {'ganztägig' if e.all_day else f'{e.start:%H:%M}–{e.end:%H:%M}'} {e.title}"
+                      + (" (Merlin)" if e.own else "") for e in events)
+        return Section(("", "Heute im Kalender:"), lines, len(events))
 
     def evening(self) -> str:
         page = self.store.list("naechste", order="oldest", limit=MAX_LIMIT)

@@ -24,11 +24,15 @@ Tasks (German output, for the owner; source "cli"):
 from __future__ import annotations
 
 import argparse
+import os
+import secrets
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-from . import bridge, config, dashboard, updater
+from . import bridge, config, dashboard, google, updater
+from .calendar import Calendar
 from .store import LIST_NAMES, OPEN_LISTS, LISTS, DuplicateError, Event, Store, StoreError, Task
 from .version import __version__
 
@@ -48,6 +52,62 @@ def cmd_config_check(_: argparse.Namespace) -> int:
           f"clients: {clients})")
     print(f"dashboard port {desk.port}, login {'on' if desk.login else 'off'}, "
           f"origin {desk.origin or 'from Host'}")
+    cal = config.load_calendar(paths.config)
+    signed = (paths.conf / google.TOKEN_FILE).is_file() and (paths.conf / google.CLIENT_FILE).is_file()
+    print(f"calendar {'on' if signed else 'off (run google-login)'}, reads: {', '.join(cal.read) or 'nothing'}, "
+          f"time zone {cal.timezone}")
+    return 0
+
+
+REDIRECT = "http://127.0.0.1:8775/"  # loopback redirect of the installed-app flow; nothing needs to listen there
+
+
+def make_calendar(paths: config.Paths) -> Calendar | None:
+    """The calendar, or None until the owner signed in (google-client.json and google-token in the config dir)."""
+    client_file, token_file = paths.conf / google.CLIENT_FILE, paths.conf / google.TOKEN_FILE
+    if not (client_file.is_file() and token_file.is_file()):
+        return None
+    cfg = config.load_calendar(paths.config)
+    return Calendar(google.Google(google.load_client(client_file), token_file), paths.state, cfg.read, cfg.timezone)
+
+
+def cmd_google_login(a: argparse.Namespace) -> int:
+    """Sign in to Google once: print the address to open, read back the address the browser landed on."""
+    paths = config.Paths.default()
+    paths.conf.mkdir(parents=True, exist_ok=True, mode=0o700)
+    client_file = paths.conf / google.CLIENT_FILE
+    if a.client:
+        google.load_client(Path(a.client))  # refuse a wrong file before copying it
+        fd = os.open(client_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(Path(a.client).read_bytes())
+        os.chmod(client_file, 0o600)
+    client = google.load_client(client_file)
+    g = google.Google(client, paths.conf / google.TOKEN_FILE)
+    verifier, challenge = google.pkce()
+    state = secrets.token_urlsafe(16)
+    print("1. Öffne diese Adresse im Browser und stimme zu (bei „App nicht überprüft“: Erweitert, dann weiter):\n")
+    print(google.auth_url(client, REDIRECT, state, challenge))
+    print("\n2. Der Browser landet danach auf einer Seite, die nicht lädt (http://127.0.0.1:8775/...).")
+    print("   Kopiere die ganze Adresse aus der Adresszeile und füge sie hier ein.\n")
+    pasted = input("Adresse: ")
+    g.exchange(google.code_from(pasted, state), REDIRECT, verifier)
+    cal = make_calendar(paths)
+    cal.own_id()
+    print("Angemeldet. Der Kalender „Merlin“ ist bereit. Blende ihn in Google Kalender ein.")
+    return 0
+
+
+def cmd_calendar_check(_: argparse.Namespace) -> int:
+    cal = make_calendar(config.Paths.default())
+    if cal is None:
+        print("Der Kalender ist noch nicht angemeldet: python3 -m merlin_desk google-login --client <datei>",
+              file=sys.stderr)
+        return 1
+    today = cal.clock().date()
+    events = cal.events(today, today + timedelta(days=6))
+    own = sum(1 for e in events if e.own)
+    print(f"Kalender ok: {len(events)} Termine in den nächsten 7 Tagen ({own} davon in Merlins Kalender).")
     return 0
 
 
@@ -61,7 +121,13 @@ def cmd_serve(_: argparse.Namespace) -> int:
     desk_token = paths.dashboard_token()
     with open_store() as store:
         try:
-            mcp = bridge.Bridge(store, tokens, update, paths.state, clock=lambda: datetime.now().astimezone())
+            try:
+                cal = make_calendar(paths)
+            except google.GoogleError as e:  # a broken client file must not stop the tasks
+                print(f"calendar off: {e}", file=sys.stderr)
+                cal = None
+            mcp = bridge.Bridge(store, tokens, update, paths.state, clock=lambda: datetime.now().astimezone(),
+                                calendar=cal)
             httpd = bridge.listen(mcp, server.port)
         except OSError as e:
             print(f"cannot listen on {bridge.ADDRESS}:{server.port}: {type(e).__name__}", file=sys.stderr)
@@ -269,6 +335,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("config-check").set_defaults(fn=cmd_config_check)
     sub.add_parser("serve").set_defaults(fn=cmd_serve)
+    gl = sub.add_parser("google-login", help="einmal bei Google anmelden (Kalender)")
+    gl.add_argument("--client", help="die heruntergeladene OAuth-Client-Datei (Desktop-App), wird übernommen")
+    gl.set_defaults(fn=cmd_google_login)
+    sub.add_parser("calendar-check", help="prüft den Zugriff auf die Kalender").set_defaults(fn=cmd_calendar_check)
     sub.add_parser("version").set_defaults(fn=lambda _: print(__version__) or 0)
     up = sub.add_parser("update")
     up.add_argument("--check", action="store_true", help="only say what would be installed")
@@ -329,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     except config.ConfigError as e:
         print(f"config error: {e}", file=sys.stderr)
         return 1
-    except StoreError as e:
+    except (StoreError, google.GoogleError) as e:
         print(e, file=sys.stderr)
         return 1
 

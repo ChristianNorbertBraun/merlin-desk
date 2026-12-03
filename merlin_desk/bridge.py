@@ -15,10 +15,12 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from datetime import datetime
+from datetime import date, datetime, time as dt_time, timedelta
 from typing import Any, Callable, TextIO
 
 from . import digest, updater
+from .calendar import Calendar, day_text, describe
+from .google import GoogleError
 from .config import UpdateConfig
 from .store import (AREA_REASON_NAMES, LIST_NAMES, LISTS, OPEN_LISTS, DuplicateError, Page, Store, StoreError,
                     Task)
@@ -171,9 +173,10 @@ class Bridge:
     """JSON-RPC and the tools. Holds no state per request; one instance serves every thread."""
 
     def __init__(self, store: Store, tokens: dict[str, str], update: UpdateConfig | None, state: Path,
-                 out: TextIO | None = None, *, clock: Callable[[], datetime]):
+                 out: TextIO | None = None, *, clock: Callable[[], datetime], calendar: Calendar | None = None):
         self.store = store
-        self.digests = digest.Digests(store, clock)
+        self.calendar = calendar
+        self.digests = digest.Digests(store, clock, calendar)
         self.tokens = dict(tokens)
         self.update = update
         self.state = Path(state)
@@ -274,6 +277,8 @@ class Bridge:
                 text, is_error = (with_notice([str(e), AGAIN]) if isinstance(e, DuplicateError) else str(e)), True
             except updater.UpdateRefused as e:
                 text, is_error = f"Kein Update: {e}", True
+            except GoogleError as e:  # German, without tokens or bodies
+                text, is_error = str(e), True
             if isinstance(text, tuple):  # (text, is_error) from a tool that decides itself
                 text, is_error = text
             return {"content": [{"type": "text", "text": cap(text)}], "isError": is_error}
@@ -338,6 +343,29 @@ class Bridge:
                 "ist abgeholt“), beste zuerst. Damit findest du die Nummer zum Verschieben oder Ändern.",
                 _obj({"text": _str("Die Beschreibung.")}, ("text",)),
                 self.t_find),
+            "termin_anlegen": tool(
+                "Legt einen Termin in Merlins eigenem Kalender „Merlin“ an, den der Besitzer neben seinem sieht: für "
+                "alles mit festem Tag oder fester Uhrzeit („morgen um 10 Brille abholen“, „Zahnarzt am Freitag“). "
+                "Rechne Wörter wie „morgen“ oder „Freitag“ selbst in ein Datum um und gib dem Besitzer genau die "
+                "Zeile mit Wochentag und Datum zurück, die das Werkzeug liefert, damit er einen Rechenfehler sieht. "
+                "Ohne Uhrzeit ganztägig. Nie Gäste: Einladungen gibt es nicht.",
+                _obj({"titel": _str("Kurzer Titel."), "datum": _str("Der Tag als JJJJ-MM-TT."),
+                      "uhrzeit": _str("Beginn als HH:MM (24 Stunden); weglassen für ganztägig."),
+                      "dauer": _int("Dauer in Minuten (Standard 60), nur mit uhrzeit."),
+                      "notiz": _str("Weitere Einzelheiten (optional).")}, ("titel", "datum")),
+                self.t_event_add),
+            "termine": tool(
+                "Zeigt die Termine des Besitzers (seinen Kalender, nur lesen) und die in Merlins Kalender, für einen "
+                "Zeitraum (Standard: heute und die nächsten 6 Tage, höchstens 31 Tage). Für „was steht an?“ "
+                "zusammen mit aufgaben_liste.",
+                _obj({"von": _str("Erster Tag als JJJJ-MM-TT (Standard heute)."),
+                      "bis": _str("Letzter Tag als JJJJ-MM-TT.")}),
+                self.t_events),
+            "termin_absagen": tool(
+                "Sagt einen Termin in Merlins Kalender ab (die id steht bei termine). Termine im Kalender des "
+                f"Besitzers kann Merlin nicht ändern. {report}",
+                _obj({"id": _str("Die id des Termins.")}, ("id",)),
+                self.t_event_cancel),
             "bereich_regel_anlegen": tool(
                 "Legt eine Regel an: kommt der Ausdruck in Titel oder Notiz einer neuen Aufgabe vor, bekommt sie "
                 f"diesen Bereich (außer der Besitzer sagt einen anderen). {report}",
@@ -421,6 +449,45 @@ class Bridge:
             return with_notice([f"nicht geändert, schon da: {short(r.duplicate_of)}", AGAIN])
         fields = ", ".join(FIELD_NAMES[f] for f in r.changed)
         return with_notice([f"geändert: #{r.task.id} {r.task.title} ({fields})"])
+
+    # -- calendar ----------------------------------------------------------------------------------------------
+
+    def _cal(self) -> Calendar:
+        if self.calendar is None:
+            raise ToolError("Der Kalender ist noch nicht eingerichtet.")
+        return self.calendar
+
+    @staticmethod
+    def _date(value: str, name: str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            raise ToolError(f"„{name}“ muss ein Datum wie 2026-12-05 sein.") from None
+
+    def t_event_add(self, a: dict) -> str:
+        cal = self._cal()
+        day = self._date(a["datum"], "datum")
+        at = None
+        if "uhrzeit" in a:
+            try:
+                at = dt_time.fromisoformat(a["uhrzeit"])
+            except ValueError:
+                raise ToolError("„uhrzeit“ muss eine Uhrzeit wie 09:30 sein.") from None
+        e = cal.create(a["titel"], day, at, a.get("dauer"), a.get("notiz"))
+        return with_notice([f"Termin angelegt: {describe(e)} [id {e.id}]"])
+
+    def t_events(self, a: dict) -> str:
+        cal = self._cal()
+        first = self._date(a["von"], "von") if "von" in a else cal.clock().date()
+        last = self._date(a["bis"], "bis") if "bis" in a else first + timedelta(days=6)
+        events = cal.events(first, last)
+        if not events:
+            return f"Keine Termine von {day_text(first)} bis {day_text(last)}."
+        return with_notice([describe(e) + (f" [id {e.id}]" if e.own else "") for e in events])
+
+    def t_event_cancel(self, a: dict) -> str:
+        e = self._cal().cancel(a["id"])
+        return with_notice([f"Abgesagt: {describe(e)}"])
 
     def t_find(self, a: dict) -> str:
         found = self.store.find(a["text"])
