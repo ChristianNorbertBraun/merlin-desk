@@ -7,6 +7,11 @@ publisher = "your-github-login"      # only releases published by this login are
 # [server]
 # port = 8773                        # the MCP endpoint, always on 127.0.0.1
 
+# [dashboard]
+# port = 8774                        # the dashboard, always on 127.0.0.1; reach it through tailscale serve
+# login = "owner@example.com"        # if set, the Tailscale-User-Login header must be this
+# origin = "https://merlin.example.ts.net:8444"  # the address the phone uses (scheme://host[:port], no path)
+
 # [areas]
 # names = ["privat", "beruflich"]    # every task has exactly one area (these are the defaults)
 # default = "privat"                 # used when neither the owner, a rule nor the agent decides

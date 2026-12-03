@@ -14,17 +14,26 @@ config.toml:
     [server]
     port = 8773                      # the MCP endpoint listens on 127.0.0.1 at this port (default 8773)
 
+    [dashboard]
+    port = 8774                      # the dashboard listens on 127.0.0.1 at this port (default 8774, not the MCP port)
+    login = "owner@example.com"      # if set, the Tailscale-User-Login header (set by tailscale serve) must be this
+    origin = "https://pi.tailnet.ts.net"  # the address the phone uses (scheme://host[:port]); POSTs must come from
+                                     # it. Without it the Origin of a POST must match the Host header.
+
     [areas]
     names = ["privat", "beruflich"]  # every task has exactly one of these (these are the defaults)
     default = "privat"               # the area of a task when nothing else decides (default: the first name)
 
-Credentials, one file each (mode 600): token-<client> (the bearer token of a chat client).
+Credentials, one file each (mode 600): token-<client> (the bearer token of a chat client), dashboard-token (the
+secret path of the dashboard, made on its first start).
 """
 from __future__ import annotations
 
 import os
 import re
+import secrets
 import tomllib
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -72,6 +81,26 @@ class Paths:
                 raise ConfigError(f"token-{name}: a client name is lowercase letters, digits and dashes")
         return found
 
+    @property
+    def dashboard_token_file(self) -> Path:
+        return self.conf / "dashboard-token"
+
+    def dashboard_token(self) -> str:
+        """The secret path token of the dashboard; made (mode 600) when there is none yet."""
+        path = self.dashboard_token_file
+        if not path.exists():
+            try:
+                self.conf.mkdir(parents=True, mode=0o700, exist_ok=True)
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                pass  # another start made it at the same time
+            except OSError as e:
+                raise ConfigError(f"cannot create {path.name}: {type(e).__name__}") from None
+            else:
+                with os.fdopen(fd, "w") as f:
+                    f.write(secrets.token_urlsafe(32) + "\n")
+        return load_token(path)
+
 
 def _load(path: Path) -> dict:
     try:
@@ -118,6 +147,59 @@ def load_server(path: Path) -> ServerConfig:
     if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
         raise ConfigError("[server] port must be a number from 1024 to 65535")
     return ServerConfig(port)
+
+
+@dataclass(frozen=True)
+class DashboardConfig:
+    port: int = 8774
+    login: str | None = None
+    origin: str | None = None  # normalised, see normalise_origin
+
+
+def normalise_origin(value: object) -> str | None:
+    """scheme://host[:port] in one form (lowercase, no default port, no slash), or None when the value is not
+    such an origin. Used for the config and for the Origin header of a request alike."""
+    if not isinstance(value, str) or not value or len(value) > 200 or not value.isascii():
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme, host = parts.scheme.lower(), parts.hostname
+    if scheme not in ("https", "http") or not host or "@" in parts.netloc:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment or "?" in value or "#" in value:
+        return None
+    if port is not None and not 1 <= port <= 65535:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    if port is None or port == {"https": 443, "http": 80}[scheme]:
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def load_dashboard(path: Path, server: ServerConfig) -> DashboardConfig:
+    """The [dashboard] section; the defaults without it. The address is always 127.0.0.1."""
+    section = _table(_load(path), "dashboard") or {}
+    port = section.get("port", DashboardConfig.port)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
+        raise ConfigError("[dashboard] port must be a number from 1024 to 65535")
+    if port == server.port:
+        raise ConfigError("[dashboard] port must differ from [server] port")
+    login = section.get("login")
+    if login is not None and (not isinstance(login, str) or not 1 <= len(login) <= 200
+                              or any(ch.isspace() or not ch.isprintable() for ch in login)):
+        raise ConfigError("[dashboard] login must be a Tailscale login without spaces")
+    origin = section.get("origin")
+    if origin is not None:
+        origin = normalise_origin(origin)
+        if origin is None:
+            raise ConfigError("[dashboard] origin must be scheme://host[:port] without a path")
+    return DashboardConfig(port, login, origin)
 
 
 @dataclass(frozen=True)

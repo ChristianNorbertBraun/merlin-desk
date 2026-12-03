@@ -70,6 +70,40 @@ The service runs as a systemd user unit of the service user: copy `examples/merl
 (and `loginctl enable-linger <user>` once, so it runs without a login). `python3 -m merlin_desk config-check` shows
 the port and the clients it found.
 
+## The dashboard
+
+`serve` also starts the dashboard for the owner on `127.0.0.1` (port from `[dashboard] port`, default 8774; it must
+differ from the MCP port, and a busy port stops the service with a config error). One page per list (Eingang,
+Nächste Schritte, Warten auf, Irgendwann/Vielleicht, and Erledigt of the last 30 days) with counts, a filter by area,
+a field at the top that captures into Eingang (the area rules decide unless the owner picks an area), and per task
+buttons to tick it off, move it, wait on someone or switch its area. A likely duplicate is shown as "schon da: …"
+with a button to add it anyway. After a task is ticked off or dropped (Verwerfen) the page offers "Rückgängig" for
+15 minutes, which puts it back where it was (in Warten auf with the same person and date). Nothing is deleted.
+
+The page has no script at all, works at 375 px width, follows light and dark mode and can be added to the iPhone
+home screen (web app manifest and icons). Every page lives under a secret path token, made on the first start in
+`~/.config/merlin-desk/dashboard-token` (mode 600); any other path gets an empty 404. The log has one line per
+request with the page name and the status, never the token or task text.
+
+Reach it only through `tailscale serve` on the owner's tailnet (setting that up is done on the machine), for example
+with the dashboard port as its target. The URL is then
+
+```
+https://<machine>.<tailnet>.ts.net[:<serve port>]/<the token from dashboard-token>/
+```
+
+In `config.toml`:
+
+```toml
+[dashboard]
+port = 8774
+login = "owner@example.com"                  # Tailscale-User-Login must be this (set by tailscale serve)
+origin = "https://merlin.example.ts.net:8444" # the address in the phone's address bar: scheme, host, port, no path
+```
+
+Set `origin`: a change (a POST) is accepted only from that origin, and the proxy may pass another `Host` to the
+service. Without it a POST is accepted only when its `Origin` matches the `Host` header.
+
 ## Command line
 
 As the service user (German output, for the owner):

@@ -1,5 +1,6 @@
 """The task commands of the command line, end to end through cli.main in a temporary home."""
 import contextlib
+import errno
 import io
 import tempfile
 import unittest
@@ -7,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from merlin_desk import __main__ as cli
+from merlin_desk import __main__ as cli, bridge, dashboard
 from merlin_desk.config import AreaConfig
 from merlin_desk.store import Store
 
@@ -125,7 +126,8 @@ class TaskCommandTests(unittest.TestCase):
         conf = Path(self.home) / "merlin-desk"
         conf.mkdir()
         (conf / "config.toml").write_text('[areas]\nnames = ["familie", "verein"]\n')
-        self.assertEqual(self.ok("config-check"), "config ok (updates off, areas: familie, verein, port 8773, clients: none)\n")
+        self.assertEqual(self.ok("config-check"), "config ok (updates off, areas: familie, verein, port 8773, clients: none)\n"
+                         "dashboard port 8774, login off, origin from Host\n")
         self.assertEqual(self.ok("add", "Training"), "Angelegt #1 in Eingang (familie, Standard)\n")
         (conf / "config.toml").write_text('[areas]\nnames = ["familie"]\ndefault = "verein"\n')
         code, _, err = self.run_cli("config-check")
@@ -145,6 +147,79 @@ class TaskCommandTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("Der Speicher ist gerade belegt. Bitte gleich noch einmal.\n", err)
         self.assertNotIn("Paket", err)
+
+
+class ServeTests(unittest.TestCase):
+    """`serve` with both listen functions mocked: no socket is opened."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.home = d.name
+        self.conf = Path(d.name) / "merlin-desk"
+        self.conf.mkdir()
+        (self.conf / "token-merlin").write_text("x" * 40)
+
+    def serve(self, desk_error=None):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": self.home, "XDG_STATE_HOME": self.home}), \
+                mock.patch.object(bridge, "listen") as mcp, \
+                mock.patch.object(dashboard, "listen", side_effect=desk_error) as desk, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["serve"])
+        return code, out.getvalue(), err.getvalue(), mcp, desk
+
+    def test_both_servers(self):
+        (self.conf / "config.toml").write_text('[dashboard]\nport = 9100\nlogin = "me@example.com"\n'
+                                               'origin = "https://Pi.example.ts.net/"\n')
+        code, out, err, mcp, desk = self.serve()
+        self.assertEqual((code, err), (0, ""))
+        token = (self.conf / "dashboard-token").read_text().strip()
+        self.assertEqual(len(token), 43)
+        d, port = desk.call_args.args
+        self.assertEqual(port, 9100)
+        self.assertIsInstance(d, dashboard.Dashboard)
+        self.assertEqual((d.token, d.login, d.origin), (token, "me@example.com", "https://pi.example.ts.net"))
+        self.assertIs(d.clock, cli.now)
+        desk.return_value.serve_forever.assert_called_once_with()
+        desk.return_value.shutdown.assert_called_once_with()
+        desk.return_value.server_close.assert_called_once_with()
+        mcp.return_value.serve_forever.assert_called_once_with()
+        self.assertIn("listening on 127.0.0.1:8773 (clients: merlin), dashboard on 127.0.0.1:9100", out)
+        self.assertNotIn(token, out + err)
+        code, _, _, _, desk = self.serve()
+        self.assertEqual(desk.call_args.args[0].token, token)  # the same token on the next start
+
+    def test_a_busy_dashboard_port(self):
+        code, out, err, mcp, desk = self.serve(OSError(errno.EADDRINUSE, "in use"))
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, "config error: [dashboard] port 8774 cannot be used on 127.0.0.1 (OSError, is it "
+                              "busy?)\n")
+        mcp.return_value.server_close.assert_called_once_with()
+        mcp.return_value.serve_forever.assert_not_called()
+        self.assertFalse((self.conf / "running-version").exists())
+
+    def test_config_errors_before_any_bind(self):
+        for text, message in (("[dashboard]\nport = 8773\n", "[dashboard] port must differ from [server] port"),
+                              ('[dashboard]\norigin = "https://x/a"\n', "[dashboard] origin must be")):
+            (self.conf / "config.toml").write_text(text)
+            with self.subTest(text=text):
+                code, out, err, mcp, desk = self.serve()
+                self.assertEqual(code, 1)
+                self.assertIn(f"config error: {message}", err)
+                mcp.assert_not_called()
+                desk.assert_not_called()
+
+    def test_config_check_shows_the_dashboard(self):
+        (self.conf / "config.toml").write_text('[dashboard]\nlogin = "me@example.com"\n'
+                                               'origin = "https://pi.example.ts.net:8444"\n')
+        out = io.StringIO()
+        with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": self.home, "XDG_STATE_HOME": self.home}), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["config-check"]), 0)
+        self.assertEqual(out.getvalue().splitlines()[1],
+                         "dashboard port 8774, login on, origin https://pi.example.ts.net:8444")
+        self.assertFalse((self.conf / "dashboard-token").exists())
 
 
 if __name__ == "__main__":
