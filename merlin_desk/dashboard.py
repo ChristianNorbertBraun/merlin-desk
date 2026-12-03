@@ -400,8 +400,8 @@ legend{position:absolute;left:-9999px}
 .flash{margin:12px 0;padding:10px 12px;border-radius:8px;background:var(--ok);overflow-wrap:anywhere}
 .flash.error{color:var(--err);border:1px solid var(--err);background:transparent}
 .flash form{margin-top:8px}
-.tabs{display:flex;gap:4px;overflow-x:auto;margin:16px 0 4px;border-bottom:1px solid var(--line)}
-.tabs a{white-space:nowrap;padding:0 10px;color:var(--fg);text-decoration:none;border-bottom:3px solid transparent}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;margin:16px 0 4px;border-bottom:1px solid var(--line)}
+.tabs a{flex:0 0 auto;white-space:nowrap;padding:0 10px;color:var(--fg);text-decoration:none;border-bottom:3px solid transparent}
 .tabs a[aria-current=page]{border-bottom-color:var(--accent);font-weight:600}
 .count{color:var(--muted);margin-left:4px}
 .filter a,.pages a{padding:0 10px;color:var(--accent)}

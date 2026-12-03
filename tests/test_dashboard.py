@@ -578,6 +578,15 @@ class AppTests(DashboardTestCase):
             self.assertLessEqual(int(value), 375)
         self.assertNotIn(" style=", text)
 
+    def test_tabs_keep_their_width_and_wrap(self):
+        # Seen on an iPhone: flex items may shrink to their min-width (44px) while their text does not wrap, so the
+        # five tab labels were drawn over each other. Tabs must not shrink, and the row wraps instead.
+        style = re.search(r"<style>(.*)</style>", self.get().body.decode(), re.S).group(1)
+        tabs = re.search(r"\.tabs\{([^}]*)\}", style).group(1)
+        tab = re.search(r"\.tabs a\{([^}]*)\}", style).group(1)
+        self.assertIn("flex-wrap:wrap", tabs)
+        self.assertIn("flex:0 0 auto", tab)
+
 
 class LogTests(DashboardTestCase):
     def test_the_log_has_no_token_task_text_login_or_origin(self):
