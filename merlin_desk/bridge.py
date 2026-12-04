@@ -348,28 +348,36 @@ class Bridge:
                 _obj({"text": _str("Die Beschreibung.")}, ("text",)),
                 self.t_find),
             "termin_anlegen": tool(
-                "Legt einen Termin in Merlins eigenem Kalender „Merlin“ an, den der Besitzer neben seinem sieht: für "
-                "alles mit festem Tag oder fester Uhrzeit („morgen um 10 Brille abholen“, „Zahnarzt am Freitag“). "
-                "Rechne Wörter wie „morgen“ oder „Freitag“ selbst in ein Datum um und gib dem Besitzer genau die "
-                "Zeile mit Wochentag und Datum zurück, die das Werkzeug liefert, damit er einen Rechenfehler sieht. "
-                "Ohne Uhrzeit ganztägig. Nie Gäste: Einladungen gibt es nicht.",
+                "Legt einen Termin in einem von Merlins eigenen Kalendern an, einer pro Bereich („Merlin privat“, "
+                "„Merlin beruflich“), die der Besitzer neben seinen sieht: für alles mit festem Tag oder fester "
+                "Uhrzeit („morgen um 10 Brille abholen“, „Zahnarzt am Freitag“). Den Bereich wählen dieselben Regeln "
+                "wie bei Aufgaben. Rechne Wörter wie „morgen“ oder „Freitag“ selbst in ein Datum um und gib dem "
+                "Besitzer genau die Zeile mit Wochentag, Datum und Kalender zurück, die das Werkzeug liefert, damit "
+                "er einen Fehler sieht. Ohne Uhrzeit ganztägig. Nie Gäste: Einladungen gibt es nicht.",
                 _obj({"titel": _str("Kurzer Titel."), "datum": _str("Der Tag als JJJJ-MM-TT."),
                       "uhrzeit": _str("Beginn als HH:MM (24 Stunden); weglassen für ganztägig."),
                       "dauer": _int("Dauer in Minuten (Standard 60), nur mit uhrzeit."),
-                      "notiz": _str("Weitere Einzelheiten (optional).")}, ("titel", "datum")),
+                      "notiz": _str("Weitere Einzelheiten (optional)."),
+                      "bereich_grund": item["properties"]["bereich_grund"], "bereich": area},
+                     ("titel", "datum", "bereich_grund")),
                 self.t_event_add),
             "termine": tool(
-                "Zeigt die Termine des Besitzers (seinen Kalender, nur lesen) und die in Merlins Kalender, für einen "
-                "Zeitraum (Standard: heute und die nächsten 6 Tage, höchstens 31 Tage). Für „was steht an?“ "
-                "zusammen mit aufgaben_liste.",
+                "Zeigt die Termine des Besitzers (seine Kalender, nur lesen) und die in Merlins Kalendern, für einen "
+                "Zeitraum (Standard: heute und die nächsten 6 Tage, höchstens 31 Tage), optional nur eines "
+                "Bereichs. Für „was steht an?“ zusammen mit aufgaben_liste.",
                 _obj({"von": _str("Erster Tag als JJJJ-MM-TT (Standard heute)."),
-                      "bis": _str("Letzter Tag als JJJJ-MM-TT.")}),
+                      "bis": _str("Letzter Tag als JJJJ-MM-TT."), "bereich": area}),
                 self.t_events),
             "termin_absagen": tool(
-                "Sagt einen Termin in Merlins Kalender ab (die id steht bei termine). Termine im Kalender des "
+                "Sagt einen Termin in Merlins Kalendern ab (die id steht bei termine). Termine in den Kalendern des "
                 f"Besitzers kann Merlin nicht ändern. {report}",
                 _obj({"id": _str("Die id des Termins.")}, ("id",)),
                 self.t_event_cancel),
+            "termin_bereich": tool(
+                "Verschiebt einen Termin von Merlin in den Kalender eines anderen Bereichs, wenn der Besitzer sagt, "
+                f"er gehöre dorthin („das ist privat“). {report}",
+                _obj({"id": _str("Die id des Termins."), "bereich": area}, ("id", "bereich")),
+                self.t_event_area),
             "bereich_regel_anlegen": tool(
                 "Legt eine Regel an: kommt der Ausdruck in Titel oder Notiz einer neuen Aufgabe vor, bekommt sie "
                 f"diesen Bereich (außer der Besitzer sagt einen anderen). {report}",
@@ -477,15 +485,19 @@ class Bridge:
             if not m:
                 raise ToolError("„uhrzeit“ muss eine Uhrzeit wie 09:30 sein.")
             at = dt_time(int(m[1]), int(m[2]))
-        e = cal.create(a["titel"], day, at, a.get("dauer"), a.get("notiz"))
-        return "\n".join([EVENT_NOTICE, f"Termin angelegt: {describe(e)} [id {e.id}]"])
+        area, reason, rule = self.store.area_for(a["titel"], a.get("notiz"), a.get("bereich"), a["bereich_grund"])
+        e = cal.create(a["titel"], day, at, a.get("dauer"), a.get("notiz"), area)
+        why = AREA_REASON_NAMES[reason] + (f": {rule.phrase}" if reason == "regel" and rule is not None else "")
+        return "\n".join([EVENT_NOTICE, f"Termin angelegt: {describe(e)} [id {e.id}] · Bereich {why}"])
 
     def t_events(self, a: dict) -> str:
         cal = self._cal()
         first = self._date(a["von"], "von") if "von" in a else cal.clock().date()
         last = self._date(a["bis"], "bis") if "bis" in a else first + timedelta(days=6)
         listing = cal.events(first, last)
-        lines = [describe(e) + (f" [id {e.id}]" if e.own else "") for e in listing.events]
+        area = a.get("bereich")
+        lines = [describe(e) + (f" [id {e.id}]" if e.own else "") for e in listing.events
+                 if area is None or e.area == area]
         if not lines:
             lines = [f"Keine Termine von {day_text(first)} bis {day_text(last)}."]
         return "\n".join([EVENT_NOTICE, *lines, *listing.notes()])
@@ -493,6 +505,10 @@ class Bridge:
     def t_event_cancel(self, a: dict) -> str:
         e = self._cal().cancel(a["id"])
         return "\n".join([EVENT_NOTICE, f"Abgesagt: {describe(e)}"])
+
+    def t_event_area(self, a: dict) -> str:
+        e = self._cal().move(a["id"], a["bereich"])
+        return "\n".join([EVENT_NOTICE, f"Verschoben: {describe(e)} [id {e.id}]"])
 
     def t_find(self, a: dict) -> str:
         found = self.store.find(a["text"])

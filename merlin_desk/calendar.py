@@ -1,8 +1,9 @@
-"""The calendar: events in Merlin's own Google calendar ("Merlin"), and the owner's calendars read-only.
+"""The calendar: events in Merlin's own Google calendars, one per area ("Merlin privat", "Merlin beruflich"), and the
+owner's calendars read-only.
 
-Merlin creates events only in the calendar this app made (scope calendar.app.created), and cancels only there. It
-never adds guests: no request body contains attendees, and every write says `sendUpdates=none`. The owner's
-calendars (`[calendar] read`, default his primary one) are only listed.
+Merlin creates events only in the calendars this app made (scope calendar.app.created), and cancels or moves them
+only there. It never adds guests: no request body contains attendees, and every write says `sendUpdates=none`. The
+owner's calendars (`[calendar] read`, each with an area; default his primary one) are only listed.
 
 Event texts from the owner's calendars are his private data: the callers mark them as data and never log them.
 """
@@ -19,7 +20,7 @@ from zoneinfo import ZoneInfo
 from .google import Google, GoogleError, any_to_str, quote
 
 NAME = "Merlin"
-ID_FILE = "calendar-id"
+LEGACY_ID_FILE = "calendar-id"  # 0.8.0 had one calendar "Merlin"; it becomes the default area's
 MAX_DAYS = 31
 MAX_MINUTES = 24 * 60
 PAGE = 100
@@ -30,11 +31,12 @@ WEEKDAYS = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
 @dataclass(frozen=True)
 class Event:
     id: str
-    own: bool  # in Merlin's calendar (else one of the owner's)
+    own: bool  # in one of Merlin's calendars (else one of the owner's)
     title: str
     start: datetime | date
     end: datetime | date
     all_day: bool
+    area: str = ""
 
 
 @dataclass(frozen=True)
@@ -57,7 +59,12 @@ def day_text(d: date) -> str:
 
 def describe(e: Event) -> str:
     """Fr 05.12.2026, 09:00–10:00 „Planung“ (Merlin)"""
-    return f"{when(e)} „{e.title}“ ({'Merlin' if e.own else 'dein Kalender'})"
+    return f"{when(e)} „{e.title}“ ({where(e)})"
+
+
+def where(e: Event) -> str:
+    """Merlin privat, Merlin beruflich, or the area of the owner's calendar."""
+    return f"{NAME} {e.area}" if e.own else e.area or "dein Kalender"
 
 
 def when(e: Event, day: date | None = None) -> str:
@@ -79,48 +86,93 @@ def when(e: Event, day: date | None = None) -> str:
 
 
 class Calendar:
-    def __init__(self, google: Google, state_dir: Path, read: tuple[str, ...] = ("primary",),
-                 tz: str = "Europe/Berlin", clock: Callable[[], datetime] | None = None):
-        self.google, self.state_dir, self.read, self.tz = google, Path(state_dir), tuple(read), ZoneInfo(tz)
+    def __init__(self, google: Google, state_dir: Path, read=(("primary", "privat"),),
+                 areas: tuple[str, ...] = ("privat", "beruflich"), tz: str = "Europe/Berlin",
+                 clock: Callable[[], datetime] | None = None):
+        """`read`: the owner's calendars as (id, area) pairs (a bare id gets the first area); `areas`: the areas,
+        the first is the default and gets the calendar of 0.8.0."""
+        self.google, self.state_dir, self.tz = google, Path(state_dir), ZoneInfo(tz)
+        self.areas = tuple(areas)
+        self.read = tuple((c, self.areas[0]) if isinstance(c, str) else (c[0], c[1]) for c in read)
         self.clock = clock or (lambda: datetime.now(self.tz))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
-    # -- Merlin's own calendar ---------------------------------------------------------------------------------
+    # -- Merlin's own calendars --------------------------------------------------------------------------------
 
-    def own_id(self, deadline: float | None = None) -> str:
-        """The id of the "Merlin" calendar; made once and kept in the state directory."""
-        with self._lock:
-            path = self.state_dir / ID_FILE
+    def _id_file(self, area: str) -> Path:
+        return self.state_dir / f"calendar-id-{area}"
+
+    def _known(self, area: str) -> str:
+        try:
+            return self._id_file(area).read_text().strip()
+        except OSError:
+            return ""
+
+    def _keep(self, area: str, cal: str) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = self.state_dir / f".calendar-id-{area}.tmp"
+        tmp.write_text(cal + "\n")
+        os.replace(tmp, self._id_file(area))
+
+    def _check_area(self, area: str) -> str:
+        if area not in self.areas:
+            raise GoogleError(f"Unbekannter Bereich „{area}“. Bekannt: {', '.join(self.areas)}")
+        return area
+
+    def _migrate(self, deadline: float | None) -> None:
+        """The one calendar "Merlin" of 0.8.0 becomes "Merlin <default area>"."""
+        legacy = self.state_dir / LEGACY_ID_FILE
+        try:
+            cal = legacy.read_text().strip()
+        except OSError:
+            return
+        if cal and not self._known(self.areas[0]):
             try:
-                found = path.read_text().strip()
-            except OSError:
-                found = ""
-            if found:
+                self.google.call("PATCH", f"/calendars/{quote(cal)}", body={"summary": f"{NAME} {self.areas[0]}"},
+                                 deadline=deadline)
+                self._keep(self.areas[0], cal)
+            except GoogleError as e:
+                if e.status not in (404, 410):
+                    raise  # try again next time
+        legacy.unlink(missing_ok=True)
+
+    def own_ids(self, deadline: float | None = None) -> dict[str, str]:
+        """The area -> id of Merlin's calendars that exist so far (none is made here)."""
+        with self._lock:
+            self._migrate(deadline)
+            return {a: cal for a in self.areas if (cal := self._known(a))}
+
+    def own_id(self, area: str | None = None, deadline: float | None = None) -> str:
+        """The id of Merlin's calendar for an area (default: the first); made once and kept in the state dir."""
+        area = self._check_area(area or self.areas[0])
+        with self._lock:
+            self._migrate(deadline)
+            if found := self._known(area):
                 return found
-            made = self.google.call("POST", "/calendars", body={"summary": NAME, "timeZone": self.tz.key},
-                                    deadline=deadline)
+            made = self.google.call("POST", "/calendars", body={"summary": f"{NAME} {area}",
+                                                                "timeZone": self.tz.key}, deadline=deadline)
             new = any_to_str(made.get("id"))
             if not new:
                 raise GoogleError("Google hat den Kalender nicht angelegt.")
-            self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            tmp = path.with_name(f".{ID_FILE}.tmp")
-            tmp.write_text(new + "\n")
-            os.replace(tmp, path)
+            self._keep(area, new)
             return new
 
-    def _own(self, fn, deadline: float | None = None):
-        """Run `fn(own_id)`; when Merlin's calendar is gone at Google (the owner deleted it), make a new one once."""
-        cal = self.own_id(deadline)
+    def _forget(self, area: str, cal: str) -> None:
+        with self._lock:
+            if self._known(area) == cal:
+                self._id_file(area).unlink(missing_ok=True)
+
+    def _own(self, area: str, fn, deadline: float | None = None):
+        """Run `fn(id)` on Merlin's calendar for `area`; when it is gone at Google (the owner deleted it), make a new
+        one once."""
+        cal = self.own_id(area, deadline)
         try:
             return fn(cal)
         except GoogleError as e:
             if e.status not in (404, 410) or self._exists(cal, deadline):
                 raise
-        with self._lock:
-            path = self.state_dir / ID_FILE
-            if path.is_file() and path.read_text().strip() == cal:
-                path.unlink()
-        return fn(self.own_id(deadline))
+        self._forget(area, cal)
+        return fn(self.own_id(area, deadline))
 
     def _exists(self, cal: str, deadline: float | None) -> bool:
         try:
@@ -132,8 +184,10 @@ class Calendar:
             raise
 
     def create(self, title: str, day: date, at: time | None = None, minutes: int | None = None,
-               note: str | None = None) -> Event:
-        """An event in Merlin's calendar: all day without a time, else `minutes` long (default 60). No guests."""
+               note: str | None = None, area: str | None = None) -> Event:
+        """An event in Merlin's calendar for `area`: all day without a time, else `minutes` long (default 60).
+        No guests."""
+        area = self._check_area(area or self.areas[0])
         title = " ".join(str(title).split())
         if not title or len(title) > 200:
             raise GoogleError("Der Titel eines Termins braucht 1 bis 200 Zeichen.")
@@ -157,35 +211,52 @@ class Calendar:
             end = (start.astimezone(timezone.utc) + timedelta(minutes=minutes or 60)).astimezone(self.tz)
             body["start"] = {"dateTime": start.isoformat(timespec="seconds"), "timeZone": self.tz.key}
             body["end"] = {"dateTime": end.isoformat(timespec="seconds"), "timeZone": self.tz.key}
-        made = self._own(lambda cal: self.google.call("POST", f"/calendars/{quote(cal)}/events",
-                                                      params={"sendUpdates": "none"}, body=body))
-        return self._event(made, own=True)
+        made = self._own(area, lambda cal: self.google.call("POST", f"/calendars/{quote(cal)}/events",
+                                                            params={"sendUpdates": "none"}, body=body))
+        return self._event(made, own=True, area=area)
 
-    def cancel(self, event_id: str) -> Event:
-        """Remove an event from Merlin's calendar; the owner's calendars cannot be touched."""
+    def _find(self, event_id: str) -> tuple[str, str, dict]:
+        """(area, calendar id, item) of an event in one of Merlin's calendars."""
         if not isinstance(event_id, str) or not event_id.strip():
             raise GoogleError("Welcher Termin?")
-        own = quote(self.own_id())
-        try:
-            found = self.google.call("GET", f"/calendars/{own}/events/{quote(event_id.strip())}")
-        except GoogleError as e:
-            if e.status not in (404, 410):
-                raise
-            raise GoogleError("Diesen Termin gibt es in Merlins Kalender nicht. "
-                              "Termine in deinem eigenen Kalender kann ich nicht ändern.", e.status) from None
-        if found.get("status") == "cancelled":
-            raise GoogleError("Dieser Termin ist schon abgesagt.")
-        event = self._event(found, own=True)
-        self.google.call("DELETE", f"/calendars/{own}/events/{quote(event_id.strip())}",
+        for area, cal in self.own_ids().items():
+            try:
+                item = self.google.call("GET", f"/calendars/{quote(cal)}/events/{quote(event_id.strip())}")
+            except GoogleError as e:
+                if e.status not in (404, 410):
+                    raise
+                continue
+            if item.get("status") == "cancelled":
+                raise GoogleError("Dieser Termin ist schon abgesagt.")
+            return area, cal, item
+        raise GoogleError("Diesen Termin gibt es in Merlins Kalendern nicht. "
+                          "Termine in deinen eigenen Kalendern kann ich nicht ändern.", 404)
+
+    def cancel(self, event_id: str) -> Event:
+        """Remove an event from Merlin's calendars; the owner's calendars cannot be touched."""
+        area, cal, item = self._find(event_id)
+        self.google.call("DELETE", f"/calendars/{quote(cal)}/events/{quote(event_id.strip())}",
                          params={"sendUpdates": "none"})
-        return event
+        return self._event(item, own=True, area=area)
+
+    def move(self, event_id: str, area: str) -> Event:
+        """Move an event from one of Merlin's calendars into the one for `area`."""
+        area = self._check_area(area)
+        was, cal, item = self._find(event_id)
+        if was == area:
+            raise GoogleError(f"Der Termin ist schon in „{NAME} {area}“.")
+        to = self.own_id(area)
+        moved = self.google.call("POST", f"/calendars/{quote(cal)}/events/{quote(event_id.strip())}/move",
+                                 params={"destination": to, "sendUpdates": "none"})
+        return self._event(moved or item, own=True, area=area)
 
     # -- reading ---------------------------------------------------------------------------------------------
 
     def events(self, first: date, last: date, deadline: float | None = None) -> Listing:
-        """The events from `first` to `last` (both included) in Merlin's and the read calendars, by start. Merlin's
-        calendar must be readable; one of the owner's that is not is named in `unreadable`. With a `deadline` (a
-        time of the Google client's clock) no request waits past it."""
+        """The events from `first` to `last` (both included) in Merlin's and the read calendars, by start. A
+        calendar of the owner that cannot be read is named in `unreadable`; one of Merlin's that the owner deleted
+        is forgotten (the next event makes it again). With a `deadline` (a time of the Google client's clock) no
+        request waits past it."""
         if last < first:
             raise GoogleError("Das Ende liegt vor dem Anfang.")
         if (last - first).days + 1 > MAX_DAYS:
@@ -194,18 +265,25 @@ class Calendar:
         hi = datetime.combine(last + timedelta(days=1), time(0), self.tz)
         found: list[Event] = []
         truncated, unreadable = False, []
-        own_items, cut = self._own(lambda cal: self._items(cal, lo, hi, deadline), deadline)
-        found += [self._event(i, own=True) for i in own_items]
-        truncated |= cut
-        for cal in self.read:
+        for area, cal in self.own_ids(deadline).items():
             try:
                 items, cut = self._items(cal, lo, hi, deadline)
             except GoogleError as e:
-                if e.status is None or e.status == 401:
-                    raise  # unreachable or signed out: nothing would work, say so
+                if e.status not in (404, 410):
+                    raise
+                self._forget(area, cal)
+                continue
+            found += [self._event(i, own=True, area=area) for i in items]
+            truncated |= cut
+        for cal, area in self.read:
+            try:
+                items, cut = self._items(cal, lo, hi, deadline)
+            except GoogleError as e:
+                if e.status not in (403, 404, 410):
+                    raise  # unreachable, signed out or Google failing: nothing would work, say so
                 unreadable.append(cal)
                 continue
-            found += [self._event(i, own=False) for i in items]
+            found += [self._event(i, own=False, area=area) for i in items]
             truncated |= cut
         return Listing(tuple(sorted(found, key=lambda e: (self._sort_key(e), e.title))), truncated, tuple(unreadable))
 
@@ -230,15 +308,15 @@ class Calendar:
     def _sort_key(self, e: Event) -> datetime:
         return datetime.combine(e.start, time(0), self.tz) if e.all_day else e.start
 
-    def _event(self, item: dict, own: bool) -> Event:
+    def _event(self, item: dict, own: bool, area: str = "") -> Event:
         start, end = item.get("start") or {}, item.get("end") or {}
         title = " ".join(any_to_str(item.get("summary")).split()) or "(ohne Titel)"
         try:
             if "date" in start:
                 return Event(any_to_str(item.get("id")), own, title, date.fromisoformat(start["date"]),
-                             date.fromisoformat(end.get("date", start["date"])), True)
+                             date.fromisoformat(end.get("date", start["date"])), True, area)
             s = datetime.fromisoformat(start["dateTime"]).astimezone(self.tz)
             e = datetime.fromisoformat(end.get("dateTime", start["dateTime"])).astimezone(self.tz)
         except (KeyError, TypeError, ValueError):
             raise GoogleError("Google hat einen Termin ohne lesbare Zeit geschickt.") from None
-        return Event(any_to_str(item.get("id")), own, title, s, e, False)
+        return Event(any_to_str(item.get("id")), own, title, s, e, False, area)

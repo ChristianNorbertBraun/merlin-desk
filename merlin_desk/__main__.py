@@ -51,10 +51,10 @@ def cmd_config_check(_: argparse.Namespace) -> int:
           f"clients: {clients})")
     print(f"dashboard port {desk.port}, login {'on' if desk.login else 'off'}, "
           f"origin {desk.origin or 'from Host'}")
-    cal = config.load_calendar(paths.config)
+    cal = config.load_calendar(paths.config).with_areas(areas)
     signed = (paths.conf / google.TOKEN_FILE).is_file() and (paths.conf / google.CLIENT_FILE).is_file()
-    print(f"calendar {'on' if signed else 'off (run google-login)'}, reads: {', '.join(cal.read) or 'nothing'}, "
-          f"time zone {cal.timezone}")
+    reads = ", ".join(f"{c} ({a})" for c, a in cal.read) or "nothing"
+    print(f"calendar {'on' if signed else 'off (run google-login)'}, reads: {reads}, time zone {cal.timezone}")
     return 0
 
 
@@ -66,8 +66,10 @@ def make_calendar(paths: config.Paths) -> Calendar | None:
     client_file, token_file = paths.conf / google.CLIENT_FILE, paths.conf / google.TOKEN_FILE
     if not (client_file.is_file() and token_file.is_file()):
         return None
-    cfg = config.load_calendar(paths.config)
-    return Calendar(google.Google(google.load_client(client_file), token_file), paths.state, cfg.read, cfg.timezone)
+    areas = config.load_areas(paths.config)
+    cfg = config.load_calendar(paths.config).with_areas(areas)
+    return Calendar(google.Google(google.load_client(client_file), token_file), paths.state, cfg.read,
+                    (areas.default, *(a for a in areas.names if a != areas.default)), cfg.timezone)
 
 
 def cmd_google_login(a: argparse.Namespace) -> int:
@@ -93,8 +95,8 @@ def cmd_google_login(a: argparse.Namespace) -> int:
         return 1
     g.exchange(google.code_from(pasted, state), REDIRECT, verifier)
     cal = make_calendar(paths)
-    cal.own_id()
-    print("Angemeldet. Der Kalender „Merlin“ ist bereit. Blende ihn in Google Kalender ein.")
+    names = [f"„Merlin {a}“" for a in cal.areas if cal.own_id(a)]
+    print(f"Angemeldet. Die Kalender {' und '.join(names)} sind bereit. Blende sie in Google Kalender ein.")
     return 0
 
 

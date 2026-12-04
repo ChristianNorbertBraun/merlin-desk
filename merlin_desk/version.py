@@ -1,2 +1,2 @@
 """The version of this code. A release is a tag `vX.Y.Z` whose merlin_desk/version.py says the same."""
-__version__ = "0.8.0"
+__version__ = "0.9.0"
