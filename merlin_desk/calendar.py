@@ -6,13 +6,21 @@ only there. It never adds guests: no request body contains attendees, and every 
 owner's calendars (`[calendar] read`, each with an area; default his primary one) are only listed.
 
 Event texts from the owner's calendars are his private data: the callers mark them as data and never log them.
+
+Titles of events someone else organised (an invitation) can be written by anyone, so they are a way to slip
+instructions to the chat agent. Such events are marked as foreign, and a foreign title with a link, an e-mail
+address, code-like characters, instruction-like words or more than FOREIGN_MAX characters is replaced by a short
+note before it leaves this module. The check is a heuristic: it makes an attack harder, it cannot rule one out.
+Descriptions, locations and guest lists are never read out at all.
 """
 from __future__ import annotations
 
 import contextlib
 import fcntl
 import os
+import re
 import threading
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -28,6 +36,20 @@ RENAME_FILE = "calendar-rename-pending"  # a calendar of 0.8.0 still to be renam
 LOCK_FILE = ".calendar.lock"  # serialises making calendars between the service and the command line
 MAX_DAYS = 31
 MAX_MINUTES = 24 * 60
+FOREIGN_MAX = 100  # characters of a foreign title
+HIDDEN_LINK = "[Titel ausgeblendet: enthält einen Link oder eine Adresse]"
+HIDDEN_ORDER = "[Titel ausgeblendet: sieht nach einer Anweisung aus]"
+HIDDEN_LONG = "[Titel ausgeblendet: zu lang]"
+_LINK = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://|\bwww\.|[\w.+-]+@[\w-]+\.[\w.]+|"
+                   r"\b[\w-]+\.(?:com|net|org|io|ai|de|ru|cn|xyz|top|app|dev|me|co|info|biz|link|site|online)\b)")
+_CODE = re.compile(r"[<>{}`$|\\]|\[\[|\]\]")
+# words that ask the agent to do something; narrow on purpose, so ordinary titles ("KI-Meetup", "Schlüssel
+# abholen", "Paket-Sendung") stay visible
+_ORDER = re.compile(r"(?i)\b(ignorier\w*|ignore\w*|anweisung(?:en)?|instructions?|befehle?|commands?|prompts?|"
+                    r"system|systemprompt|assistent(?:in)?|assistant|agent|merlin|curl|wget|tokens?|"
+                    r"passw(?:o|ö)r(?:d|t)\w*|send(?:e|en|et)?|schick(?:e|en|t)?|weiterleiten|forward|"
+                    r"upload\w*|hochladen|aufrufen|execute|ausfuhr(?:e|en)|vergiss|forget|override|tools?|"
+                    r"werkzeuge?)\b")
 PAGE = 100
 MAX_PER_CALENDAR = 250
 WEEKDAYS = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
@@ -42,6 +64,7 @@ class Event:
     end: datetime | date
     all_day: bool
     area: str = ""
+    foreign: bool = False  # organised by someone else (an invitation), its title may be hidden
 
 
 @dataclass(frozen=True)
@@ -68,10 +91,28 @@ def describe(e: Event) -> str:
 
 
 def where(e: Event) -> str:
-    """Merlin privat, Merlin beruflich, or the area of the owner's calendar."""
+    """Merlin privat, Merlin beruflich, or the area of the owner's calendar; "Einladung von außen" for a foreign
+    event."""
     if e.own:
         return NAME if e.area in ("", LEGACY) else f"{NAME} {e.area}"
-    return e.area or "dein Kalender"
+    return (e.area or "dein Kalender") + (", Einladung von außen" if e.foreign else "")
+
+
+def _plain(text: str) -> str:
+    """Letters without accents and look-alike forms (ﬁ, ｃｕｒｌ, ü -> u), for the checks only."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+
+
+def screen(title: str) -> str:
+    """A foreign title as it may reach the agent: unchanged, or a note why it is hidden."""
+    plain = _plain(title)
+    if len(title) > FOREIGN_MAX:
+        return HIDDEN_LONG
+    if _LINK.search(plain):
+        return HIDDEN_LINK
+    if _CODE.search(plain) or _ORDER.search(plain):
+        return HIDDEN_ORDER
+    return title
 
 
 def when(e: Event, day: date | None = None) -> str:
@@ -335,7 +376,7 @@ class Calendar:
                     raise  # unreachable, signed out or Google failing: nothing would work, say so
                 unreadable.append(cal)
                 continue
-            found += [self._event(i, own=False, area=area) for i in items]
+            found += [self._event(i, own=False, area=area, cal=cal) for i in items]
             truncated |= cut
         return Listing(tuple(sorted(found, key=lambda e: (self._sort_key(e), e.title))), truncated, tuple(unreadable))
 
@@ -360,15 +401,30 @@ class Calendar:
     def _sort_key(self, e: Event) -> datetime:
         return datetime.combine(e.start, time(0), self.tz) if e.all_day else e.start
 
-    def _event(self, item: dict, own: bool, area: str = "") -> Event:
+    def _foreign(self, item: dict, cal: str) -> bool:
+        """Organised by someone other than the owner: not by the signed-in account (`self`), not by the calendar it
+        is in, and not by any calendar he lets Merlin read (his other accounts: he may invite himself across them)."""
+        organizer = item.get("organizer") if isinstance(item.get("organizer"), dict) else {}
+        if not organizer:
+            return False  # Google always sends one; without it there is nothing to go by
+        if organizer.get("self") is True:
+            return False
+        email = any_to_str(organizer.get("email")).lower()
+        mine = {cal.lower()} | {c.lower() for c, _ in self.read}
+        return not (email and email in mine)
+
+    def _event(self, item: dict, own: bool, area: str = "", cal: str = "") -> Event:
         start, end = item.get("start") or {}, item.get("end") or {}
         title = " ".join(any_to_str(item.get("summary")).split()) or "(ohne Titel)"
+        foreign = not own and self._foreign(item, cal)
+        if foreign:
+            title = screen(title)
         try:
             if "date" in start:
                 return Event(any_to_str(item.get("id")), own, title, date.fromisoformat(start["date"]),
-                             date.fromisoformat(end.get("date", start["date"])), True, area)
+                             date.fromisoformat(end.get("date", start["date"])), True, area, foreign)
             s = datetime.fromisoformat(start["dateTime"]).astimezone(self.tz)
             e = datetime.fromisoformat(end.get("dateTime", start["dateTime"])).astimezone(self.tz)
         except (KeyError, TypeError, ValueError):
             raise GoogleError("Google hat einen Termin ohne lesbare Zeit geschickt.") from None
-        return Event(any_to_str(item.get("id")), own, title, s, e, False, area)
+        return Event(any_to_str(item.get("id")), own, title, s, e, False, area, foreign)
