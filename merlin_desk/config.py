@@ -25,7 +25,9 @@ config.toml:
     default = "privat"               # the area of a task when nothing else decides (default: the first name)
 
     [calendar]
-    read = ["primary"]               # the owner's calendars Merlin may read (default: his main calendar)
+    read = { primary = "privat", "team@group.calendar.google.com" = "beruflich" }
+                                     # the owner's calendars Merlin may read, each with its area
+                                     # (a list of ids gives them all the default area; default: his main calendar)
     timezone = "Europe/Berlin"       # for events without a time zone and for "today"
 
 Credentials, one file each (mode 600): token-<client> (the bearer token of a chat client), dashboard-token (the
@@ -236,8 +238,19 @@ def load_areas(path: Path) -> AreaConfig:
 
 @dataclass(frozen=True)
 class CalendarConfig:
-    read: tuple[str, ...] = ("primary",)  # the owner's calendars Merlin may read ("primary" = his main calendar)
+    # the owner's calendars Merlin may read, as (id, area); "primary" is his main calendar, "" the default area
+    read: tuple[tuple[str, str], ...] = (("primary", ""),)
     timezone: str = "Europe/Berlin"
+
+    def with_areas(self, areas: "AreaConfig") -> "CalendarConfig":
+        """The default area filled in, and every area checked against the configured ones."""
+        out = []
+        for cal, area in self.read:
+            area = area or areas.default
+            if area not in areas.names:
+                raise ConfigError(f"[calendar] read: unknown area {area!r} (known: {', '.join(areas.names)})")
+            out.append((cal, area))
+        return CalendarConfig(tuple(out), self.timezone)
 
 
 CALENDAR_ID_RE = re.compile(r"[A-Za-z0-9._@#+-]{1,200}")
@@ -249,16 +262,20 @@ def load_calendar(path: Path) -> CalendarConfig:
     section = _table(_load(path), "calendar")
     if section is None:
         return CalendarConfig()
-    read = section.get("read", list(CalendarConfig.read))
-    if not isinstance(read, list) or not all(isinstance(c, str) and CALENDAR_ID_RE.fullmatch(c) for c in read):
-        raise ConfigError("[calendar] read must be a list of calendar ids, for example [\"primary\"]")
+    read = section.get("read", ["primary"])
+    if isinstance(read, list):
+        read = {c: "" for c in read} if all(isinstance(c, str) for c in read) and len(set(read)) == len(read) else None
+    if (not isinstance(read, dict)
+            or not all(CALENDAR_ID_RE.fullmatch(c) and isinstance(a, str) for c, a in read.items())):
+        raise ConfigError("[calendar] read must be a table of calendar id = area, for example "
+                          "{ primary = \"privat\" }, or a list of ids")
     tz = section.get("timezone", CalendarConfig.timezone)
     try:
         from zoneinfo import ZoneInfo
         ZoneInfo(tz)
     except Exception:
         raise ConfigError("[calendar] timezone must be a time zone name like Europe/Berlin") from None
-    return CalendarConfig(tuple(read), tz)
+    return CalendarConfig(tuple(read.items()), tz)
 
 def load_token(path: Path) -> str:
     try:

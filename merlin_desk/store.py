@@ -424,6 +424,20 @@ class Store:
                 self._log(c, task_id, "person", None, person, now, source)
             return AddResult(self._get(c, task_id), True, None, reason, rule)
 
+    def area_for(self, title: str, note: str | None = None, area: str | None = None,
+                 area_reason: str | None = None) -> tuple[str, str, Rule | None]:
+        """The area something with this title and note gets, by the same rules as a new task: said, else the
+        longest matching rule, else the estimate, else the default. Writes nothing (used for calendar events)."""
+        title, note = _title(title), _note(note)
+        if area_reason not in (None, "gesagt", "geschaetzt"):
+            raise StoreError("Unbekannter Grund für den Bereich.")
+        if area is not None:
+            self._area(area)
+        elif area_reason == "gesagt":
+            raise StoreError("Kein Bereich angegeben.")
+        with self._read("area_for") as c:
+            return self._choose_area(c, title, note, area, area_reason)
+
     def _choose_area(self, c: sqlite3.Connection, title: str, note: str | None, area: str | None,
                      reason: str | None) -> tuple[str, str, Rule | None]:
         if reason == "gesagt" and area is not None:

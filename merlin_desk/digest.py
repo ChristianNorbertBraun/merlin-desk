@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable
 
-from .calendar import when
+from .calendar import when, where
 from .google import GoogleError
 from .store import LIST_NAMES, MAX_LIMIT, OPEN_LISTS, STAMP, Store, Task
 
@@ -161,7 +161,7 @@ class Digests:
         notes = tuple(f"• {n}" for n in listing.notes())
         if not listing.events:
             return Section(("", "Heute keine Termine."), notes, len(notes))
-        lines = tuple(f"• {when(e, day)} {e.title}" + (" (Merlin)" if e.own else "") for e in listing.events)
+        lines = tuple(f"• {when(e, day)} {e.title} ({where(e)})" for e in listing.events)
         return Section(("", "Heute im Kalender:"), lines + notes, len(lines) + len(notes))
 
     def evening(self) -> str:

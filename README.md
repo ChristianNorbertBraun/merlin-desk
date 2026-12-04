@@ -157,20 +157,24 @@ Lists: `eingang`, `naechste`, `warten`, `irgendwann`, `erledigt`, `verworfen`. A
 
 ## Calendar
 
-Merlin reads the owner's Google calendar and puts appointments with a fixed day or time into a calendar of its own,
-"Merlin", which the owner shows next to his own. It never adds guests or sends invitations, and it can only change
-or cancel events in its own calendar.
+Merlin reads the owner's Google calendars and puts appointments with a fixed day or time into calendars of its own,
+one per area ("Merlin privat", "Merlin beruflich"), which the owner shows next to his own. It never adds guests or
+sends invitations, and it can only change, move or cancel events in its own calendars.
 
-- Scopes: `calendar.app.created` (the "Merlin" calendar and its events only) and `calendar.events.readonly`.
-- Tools: `termin_anlegen` (title, date, optional time, duration, note), `termine` (a range of days, both
-  calendars), `termin_absagen` (Merlin's calendar only). The morning digest lists today's events.
+- Scopes: `calendar.app.created` (Merlin's calendars and their events only) and `calendar.events.readonly`.
+- Tools: `termin_anlegen` (title, date, optional time, duration, note; the area by the same rules as tasks),
+  `termine` (a range of days, all calendars, optionally one area), `termin_absagen` and `termin_bereich` (move an
+  event to another area's calendar; both only in Merlin's calendars). The morning digest lists today's events.
 - Set up once: in a Google Cloud project of the owner's account enable the Google Calendar API, set the OAuth
   consent screen to "In production" (else the sign-in expires after 7 days), create an OAuth client of type
   "Desktop app" and download its JSON. Then, as the service user:
   `python3 -m merlin_desk google-login --client client_secret.json` and open the printed address; paste the address
   the browser lands on (`http://127.0.0.1:8775/?...`, it does not load). `python3 -m merlin_desk calendar-check`
   confirms access. Restart the service.
-- `[calendar] read = ["primary"]` names the calendars Merlin may read; `timezone` defaults to Europe/Berlin.
+- `[calendar] read = { primary = "privat", "<calendar id>" = "beruflich" }` names the calendars Merlin may read and
+  their areas (a list of ids gives them the default area). Calendars of other Google accounts: share them with the
+  signed-in account ("See all event details") and add their ids. `timezone` defaults to Europe/Berlin.
+- The single calendar "Merlin" of 0.8.0 is renamed to "Merlin <default area>" on first use.
 
 ## Tests
 
