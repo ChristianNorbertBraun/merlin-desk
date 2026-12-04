@@ -164,7 +164,7 @@ sends invitations, and it can only change, move or cancel events in its own cale
 - Scopes: `calendar.app.created` (Merlin's calendars and their events only) and `calendar.events.readonly`.
 - Tools: `termin_anlegen` (title, date, optional time, duration, note; the area by the same rules as tasks),
   `termine` (a range of days, all calendars, optionally one area), `termin_absagen` and `termin_bereich` (move an
-  event to another area's calendar; both only in Merlin's calendars). The morning digest lists today's events.
+  event to another area's calendar; both only in Merlin's calendars). The morning digest lists today's events, the evening digest tomorrow's, and the Sunday review names Monday's first event.
 - Set up once: in a Google Cloud project of the owner's account enable the Google Calendar API, set the OAuth
   consent screen to "In production" (else the sign-in expires after 7 days), create an OAuth client of type
   "Desktop app" and download its JSON. Then, as the service user:
