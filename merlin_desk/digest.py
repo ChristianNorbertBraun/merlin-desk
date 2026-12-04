@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 from .calendar import when, where
@@ -146,23 +146,47 @@ class Digests:
         return fit(head, sections, tail)
 
     def _today(self) -> Section | None:
-        """Today's events from Merlin's and the owner's calendars, or None without a calendar. The calendar gets
+        return self._day(0, "Heute")
+
+    def _listing(self, day: date):
+        """(listing, None) or (None, a short section saying why the calendar is missing). The calendar gets
         CALENDAR_BUDGET seconds, so the digest script (which waits 20) still gets the tasks when Google hangs."""
-        if self.calendar is None:
-            return None
-        day = self.calendar.clock().date()
         try:
-            listing = self.calendar.events(day, day, deadline=self.calendar.google.clock() + CALENDAR_BUDGET)
+            return self.calendar.events(day, day, deadline=self.calendar.google.clock() + CALENDAR_BUDGET), None
         except GoogleError as e:
-            return Section(("", "Kalender:"), (f"• {e}",), 1)
+            return None, Section(("", "Kalender:"), (f"• {e}",), 1)
         except Exception as e:  # the tasks must still come; only the error's type goes to the log
             print(f"calendar error type={type(e).__name__}", file=sys.stderr, flush=True)
-            return Section(("", "Kalender:"), ("• gerade nicht lesbar",), 1)
+            return None, Section(("", "Kalender:"), ("• gerade nicht lesbar",), 1)
+
+    def _day(self, offset: int, word: str) -> Section | None:
+        """The events of today (offset 0, "Heute") or tomorrow (1, "Morgen"), or None without a calendar."""
+        if self.calendar is None:
+            return None
+        day = self.calendar.clock().date() + timedelta(days=offset)
+        listing, failed = self._listing(day)
+        if failed is not None:
+            return failed
         notes = tuple(f"• {n}" for n in listing.notes())
         if not listing.events:
-            return Section(("", "Heute keine Termine."), notes, len(notes))
+            return Section(("", f"{word} keine Termine."), notes, len(notes))
         lines = tuple(f"• {when(e, day)} {e.title} ({where(e)})" for e in listing.events)
-        return Section(("", "Heute im Kalender:"), lines + notes, len(lines) + len(notes))
+        return Section(("", f"{word} im Kalender:"), lines + notes, len(lines) + len(notes))
+
+    def _first_on_monday(self) -> Section | None:
+        """The first event of the coming Monday (the first with a time, else the first all-day one)."""
+        if self.calendar is None:
+            return None
+        today = self.calendar.clock().date()
+        monday = today + timedelta(days=(7 - today.weekday()) % 7 or 7)
+        listing, failed = self._listing(monday)
+        if failed is not None:
+            return failed
+        timed = [e for e in listing.events if not e.all_day] or list(listing.events)
+        if not timed:
+            return Section(("", "Montag: keine Termine."), (), 0)
+        e = timed[0]
+        return Section(("", f"Montag, erster Termin: {when(e, monday)} {e.title} ({where(e)})"), (), 0)
 
     def evening(self) -> str:
         page = self.store.list("naechste", order="oldest", limit=MAX_LIMIT)
@@ -171,6 +195,10 @@ class Digests:
                                 tuple(self._line(t) for t in page.items), page.total)]
         else:
             sections = [Section(("Keine offenen nächsten Schritte.",), (), 0)]
+        tomorrow = self._day(1, "Morgen")
+        if tomorrow is not None:  # first, like the morning; then a blank line before the tasks
+            sections[0] = Section(("",) + sections[0].heading, sections[0].items, sections[0].total)
+            sections.insert(0, Section(tomorrow.heading[1:], tomorrow.items, tomorrow.total))
         return fit(["Guten Abend!", ""], sections, ["", EVENING_QUESTION])
 
     def weekly(self) -> str:
@@ -179,6 +207,9 @@ class Digests:
         someday = self.store.list("irgendwann", order="oldest", limit=SOMEDAY_SHOWN)
         done = self.store.counts(closed_days=DONE_DAYS_WEEKLY)["erledigt"]
         sections = []
+        monday = self._first_on_monday()
+        if monday is not None:
+            sections.append(monday)
         if inbox.total:
             sections.append(Section(("", f"Eingang ({inbox.total}), die ältesten zuerst:"),
                                     tuple(self._line(t) for t in inbox.items), inbox.total))
