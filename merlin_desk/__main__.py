@@ -95,8 +95,15 @@ def cmd_google_login(a: argparse.Namespace) -> int:
         return 1
     g.exchange(google.code_from(pasted, state), REDIRECT, verifier)
     cal = make_calendar(paths)
-    names = [f"„Merlin {a}“" for a in cal.areas if cal.own_id(a)]
-    print(f"Angemeldet. Die Kalender {' und '.join(names)} sind bereit. Blende sie in Google Kalender ein.")
+    names = []
+    for area in cal.areas:
+        cal.own_id(area)
+        names.append(f"„Merlin {area}“")
+    if len(names) == 1:
+        print(f"Angemeldet. Der Kalender {names[0]} ist bereit. Blende ihn in Google Kalender ein.")
+    else:
+        listed = ", ".join(names[:-1]) + " und " + names[-1]
+        print(f"Angemeldet. Die Kalender {listed} sind bereit. Blende sie in Google Kalender ein.")
     return 0
 
 

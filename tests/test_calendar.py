@@ -45,6 +45,8 @@ class FakeGoogle:
         self.gate = None  # a threading.Event the calendar creation waits on
         self.timeouts = []
         self.renamed = {}
+        self.tombstones = True
+        self.patch_status = 200
         self.next_id = 0
 
     def __call__(self, method, url, headers, body, timeout):
@@ -76,17 +78,21 @@ class FakeGoogle:
             if segs[1] not in self.calendars:
                 return 404, b"{}"
             if method == "PATCH":
+                if self.patch_status != 200:
+                    return self.patch_status, b"{}"
                 self.renamed[segs[1]] = json.loads(body)["summary"]
             return 200, json.dumps({"id": segs[1]}).encode()
         if (method == "POST" and len(segs) == 5 and segs[0] == "calendars" and segs[2] == "events"
                 and segs[4] == "move"):
             assert query.get("sendUpdates") == ["none"], query
             source, target = self.calendars.get(segs[1], []), self.calendars.get(query["destination"][0])
-            found = [e for e in source if e["id"] == segs[3]]
+            found = [e for e in source if e["id"] == segs[3] and e.get("status") != "cancelled"]
             if not found or target is None:
                 return 404, b"{}"
             source.remove(found[0])
-            target.append(found[0])
+            if self.tombstones:  # like Google: a cancelled copy stays where the event was
+                source.append({**found[0], "status": "cancelled"})
+            target[:] = [e for e in target if e["id"] != found[0]["id"]] + [found[0]]
             return 200, json.dumps(found[0]).encode()
         if segs[:1] == ["calendars"] and len(segs) >= 3 and segs[2] == "events":
             cal = segs[1]
@@ -114,14 +120,18 @@ class FakeGoogle:
                 if at + self.page_size < len(found):
                     answer["nextPageToken"] = str(at + self.page_size)
                 return 200, json.dumps(answer).encode()
-            found = [e for e in events if e["id"] == segs[3]]
+            found = sorted((e for e in events if e["id"] == segs[3]), key=lambda e: e.get("status") == "cancelled")
             if not found:
                 return 404, b"{}"
             if method == "GET":
                 return 200, json.dumps(found[0]).encode()
             if method == "DELETE":
                 assert query.get("sendUpdates") == ["none"], query
+                if found[0].get("status") == "cancelled":
+                    return 410, b"{}"
                 events.remove(found[0])
+                if self.tombstones:
+                    events.append({**found[0], "status": "cancelled"})
                 return 204, b""
         return 400, b"{}"
 
@@ -129,6 +139,9 @@ class FakeGoogle:
     def _within(event, lo, hi):
         start = event["start"].get("dateTime") or event["start"]["date"] + "T00:00:00+01:00"
         return datetime.fromisoformat(lo) <= datetime.fromisoformat(start) < datetime.fromisoformat(hi)
+
+    def live(self, cal):
+        return [e for e in self.calendars[cal] if e.get("status") != "cancelled"]
 
     def bodies(self):
         return [json.loads(b) for m, u, h, b in self.requests if b and u != google.TOKEN_URL]
@@ -288,7 +301,7 @@ class CalendarTests(CalendarTestCase):
                                                "start": {"dateTime": "2026-12-05T11:00:00+01:00"},
                                                "end": {"dateTime": "2026-12-05T12:00:00+01:00"}})
         self.assertEqual(self.cal.cancel(e.id).title, "Planung")
-        self.assertEqual(self.fake.calendars["merlin-cal"], [])
+        self.assertEqual(self.fake.live("merlin-cal"), [])
         with self.assertRaisesRegex(GoogleError, "eigenen Kalendern kann ich nicht"):
             self.cal.cancel("p1")
         self.assertEqual(len(self.fake.calendars["primary"]), 1)
@@ -536,7 +549,7 @@ class AreaTests(CalendarTestCase):
         self.assertFalse(error, text)
         self.assertIn("Verschoben: Fr 04.12.2026, 09:00–10:00 „Zahnarzt“ (Merlin privat)", text)
         privat, beruflich = self.cal.own_id("privat"), self.cal.own_id("beruflich")
-        self.assertEqual(([x["id"] for x in self.fake.calendars[privat]], self.fake.calendars[beruflich]), ([e.id], []))
+        self.assertEqual(([x["id"] for x in self.fake.live(privat)], self.fake.live(beruflich)), ([e.id], []))
         text, error = self.call(b, "termin_bereich", id=e.id, bereich="privat")
         self.assertEqual((error, text), (True, "Der Termin ist schon in „Merlin privat“."))
         self.fake.calendars["primary"].append({"id": "p1", "summary": "Team",
@@ -551,7 +564,7 @@ class AreaTests(CalendarTestCase):
         self.cal.create("Planung", date(2026, 12, 4), area="privat")
         e = self.cal.create("Review", date(2026, 12, 4), area="beruflich")
         self.assertEqual(self.cal.cancel(e.id).area, "beruflich")
-        self.assertEqual(self.fake.calendars[self.cal.own_id("beruflich")], [])
+        self.assertEqual(self.fake.live(self.cal.own_id("beruflich")), [])
 
     def test_the_owners_calendars_carry_their_area(self):
         cal = Calendar(self.google, self.dir / "state", read=(("primary", "privat"), ("work@example.com", "beruflich")),
@@ -579,6 +592,123 @@ class AreaTests(CalendarTestCase):
         with self.assertRaisesRegex(GoogleError, "Unbekannter Bereich"):
             self.cal.create("X", date(2026, 12, 4), area="verein")
 
+
+
+class AreaReviewTests(AreaTests):
+    """The edges the review of the areas found."""
+
+    def test_after_a_move_cancel_and_move_back_find_the_live_copy(self):
+        e = self.cal.create("Zahnarzt", date(2026, 12, 4), time(9), area="privat")
+        self.cal.move(e.id, "beruflich")  # a cancelled copy stays in Merlin privat
+        self.assertEqual(self.cal.move(e.id, "privat").area, "privat")
+        self.assertEqual(self.cal.cancel(e.id).area, "privat")
+        with self.assertRaisesRegex(GoogleError, "schon abgesagt"):
+            self.cal.cancel(e.id)
+
+    def test_a_calendar_of_an_area_removed_from_the_config_stays_reachable(self):
+        e = self.cal.create("Review", date(2026, 12, 4), time(9), area="beruflich")
+        only = Calendar(self.google, self.dir / "state", areas=("privat",), clock=lambda: NOW)
+        listing = only.events(date(2026, 12, 4), date(2026, 12, 4))
+        self.assertEqual([describe(x) for x in listing.events], ["Fr 04.12.2026, 09:00–10:00 „Review“ (Merlin beruflich)"])
+        self.assertEqual(only.move(e.id, "privat").area, "privat")
+        with self.assertRaisesRegex(GoogleError, "Unbekannter Bereich"):
+            only.create("X", date(2026, 12, 4), area="beruflich")  # but nothing new goes there
+
+    def test_a_failing_rename_blocks_nothing_and_is_tried_again(self):
+        state = self.dir / "state"
+        state.mkdir()
+        (state / "calendar-id").write_text("old-cal\n")
+        self.fake.calendars["old-cal"] = []
+        self.fake.patch_status = 500
+        self.assertEqual(self.cal.own_id("beruflich"), "merlin-cal")
+        self.assertEqual(self.cal.events(date(2026, 12, 4), date(2026, 12, 4)).events, ())
+        self.assertEqual(self.cal.own_ids(), {"privat": "old-cal", "beruflich": "merlin-cal"})
+        self.assertEqual(self.fake.renamed, {})
+        self.assertTrue((state / "calendar-rename-pending").exists())
+        self.fake.patch_status = 200
+        self.cal.own_ids()
+        self.assertEqual(self.fake.renamed, {"old-cal": "Merlin privat"})
+        self.assertFalse((state / "calendar-rename-pending").exists())
+        self.fake.patch_status = 404  # gone at Google: the rename is dropped, the reading forgets the calendar
+        (state / "calendar-rename-pending").write_text("old-cal\n")
+        self.cal.own_ids()
+        self.assertFalse((state / "calendar-rename-pending").exists())
+
+    def test_a_0_8_0_calendar_next_to_a_newer_one_is_kept(self):
+        state = self.dir / "state"
+        self.assertEqual(self.cal.own_id("privat"), "merlin-cal")
+        (state / "calendar-id").write_text("old-cal\n")  # 0.8.0 again after a rollback made a new "Merlin"
+        self.fake.calendars["old-cal"] = [{"id": "o1", "summary": "Alt", "start": {"date": "2026-12-04"},
+                                           "end": {"date": "2026-12-05"}}]
+        listing = self.cal.events(date(2026, 12, 4), date(2026, 12, 4))
+        self.assertEqual([describe(x) for x in listing.events], ["Fr 04.12.2026, ganztägig „Alt“ (Merlin)"])
+        self.assertEqual(self.cal.own_ids()["legacy"], "old-cal")
+        self.assertEqual(self.cal.cancel("o1").title, "Alt")
+
+    def test_reading_forgets_a_deleted_merlin_calendar(self):
+        self.cal.create("Planung", date(2026, 12, 4), area="beruflich")
+        del self.fake.calendars["merlin-cal"]
+        self.assertEqual(self.cal.events(date(2026, 12, 4), date(2026, 12, 4)).events, ())
+        self.assertNotIn("beruflich", self.cal.own_ids())
+
+    def test_moving_into_a_deleted_calendar_makes_it_again(self):
+        e = self.cal.create("Planung", date(2026, 12, 4), area="privat")
+        self.cal.own_id("beruflich")
+        del self.fake.calendars["merlin-cal2"]
+        self.assertEqual(self.cal.move(e.id, "beruflich").area, "beruflich")
+        self.assertEqual(self.cal.own_id("beruflich"), "merlin-cal3")
+
+    def test_the_area_filter_also_applies_to_the_owners_calendars(self):
+        b = self.bridge()
+        cal = Calendar(self.google, self.dir / "state", read=(("primary", "privat"), ("work@example.com", "beruflich")),
+                       clock=lambda: NOW)
+        b.calendar = cal
+        self.fake.calendars["primary"] = [{"id": "p1", "summary": "Kino", "start": {"date": "2026-12-04"},
+                                           "end": {"date": "2026-12-05"}}]
+        self.fake.calendars["work@example.com"] = [{"id": "w1", "summary": "Standup", "start": {"date": "2026-12-04"},
+                                                    "end": {"date": "2026-12-05"}}]
+        text, _ = self.call(b, "termine", bereich="beruflich")
+        self.assertIn("Standup", text)
+        self.assertNotIn("Kino", text)
+
+    def test_two_threads_with_a_migration_due_make_one_calendar_and_one_rename(self):
+        state = self.dir / "state"
+        state.mkdir()
+        (state / "calendar-id").write_text("old-cal\n")
+        self.fake.calendars["old-cal"] = []
+        self.fake.gate = threading.Event()
+        barrier, ids = threading.Barrier(2), []
+
+        def first_call():
+            barrier.wait()
+            ids.append(self.cal.own_id("beruflich"))
+
+        threads = [threading.Thread(target=first_call) for _ in range(2)]
+        for th in threads:
+            th.start()
+        self.fake.gate.set()
+        for th in threads:
+            th.join(5)
+        patches = [u for m, u, h, b in self.fake.requests if m == "PATCH"]
+        self.assertEqual((ids, self.fake.made, len(patches)), (["merlin-cal", "merlin-cal"], 1, 1))
+
+    def test_waiting_for_the_lock_counts_against_the_deadline(self):
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with self.cal._lock:
+                held.set()
+                release.wait(5)
+
+        th = threading.Thread(target=hold)
+        th.start()
+        held.wait(5)
+        try:
+            with self.assertRaisesRegex(GoogleError, "nicht erreichbar"):
+                self.cal.events(date(2026, 12, 4), date(2026, 12, 4), deadline=1000.0 + 0.7)
+        finally:
+            release.set()
+            th.join(5)
 
 
 class ConfigAndCommandTests(unittest.TestCase):

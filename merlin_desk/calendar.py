@@ -9,6 +9,8 @@ Event texts from the owner's calendars are his private data: the callers mark th
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import threading
 from dataclasses import dataclass
@@ -17,10 +19,13 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from .google import Google, GoogleError, any_to_str, quote
+from .google import UNREACHABLE, Google, GoogleError, any_to_str, quote
 
 NAME = "Merlin"
 LEGACY_ID_FILE = "calendar-id"  # 0.8.0 had one calendar "Merlin"; it becomes the default area's
+LEGACY = "legacy"  # the key of a 0.8.0 calendar that could not become the default area's (shown as "Merlin")
+RENAME_FILE = "calendar-rename-pending"  # a calendar of 0.8.0 still to be renamed to "Merlin <default area>"
+LOCK_FILE = ".calendar.lock"  # serialises making calendars between the service and the command line
 MAX_DAYS = 31
 MAX_MINUTES = 24 * 60
 PAGE = 100
@@ -64,7 +69,9 @@ def describe(e: Event) -> str:
 
 def where(e: Event) -> str:
     """Merlin privat, Merlin beruflich, or the area of the owner's calendar."""
-    return f"{NAME} {e.area}" if e.own else e.area or "dein Kalender"
+    if e.own:
+        return NAME if e.area in ("", LEGACY) else f"{NAME} {e.area}"
+    return e.area or "dein Kalender"
 
 
 def when(e: Event, day: date | None = None) -> str:
@@ -119,43 +126,84 @@ class Calendar:
             raise GoogleError(f"Unbekannter Bereich „{area}“. Bekannt: {', '.join(self.areas)}")
         return area
 
+    @contextlib.contextmanager
+    def _locked(self, deadline: float | None = None):
+        """The lock for Merlin's calendar ids; with a deadline, waiting for it counts against the budget."""
+        if deadline is None:
+            got = self._lock.acquire()
+        else:
+            left = deadline - self.google.clock()
+            got = left > 0.5 and self._lock.acquire(timeout=left - 0.5)
+        if not got:
+            raise GoogleError(UNREACHABLE)
+        try:
+            yield
+        finally:
+            self._lock.release()
+
     def _migrate(self, deadline: float | None) -> None:
-        """The one calendar "Merlin" of 0.8.0 becomes "Merlin <default area>"."""
+        """The one calendar "Merlin" of 0.8.0 becomes the default area's and is renamed to "Merlin <area>". The
+        rename is best effort: it is tried again later and never blocks anything. Called with the lock held."""
         legacy = self.state_dir / LEGACY_ID_FILE
         try:
             cal = legacy.read_text().strip()
         except OSError:
-            return
-        if cal and not self._known(self.areas[0]):
-            try:
-                self.google.call("PATCH", f"/calendars/{quote(cal)}", body={"summary": f"{NAME} {self.areas[0]}"},
-                                 deadline=deadline)
+            cal = None
+        if cal is not None:
+            default = self._known(self.areas[0])
+            if cal and not default:
                 self._keep(self.areas[0], cal)
-            except GoogleError as e:
-                if e.status not in (404, 410):
-                    raise  # try again next time
-        legacy.unlink(missing_ok=True)
+                (self.state_dir / RENAME_FILE).write_text(cal + "\n")
+                legacy.unlink(missing_ok=True)
+            elif cal and cal != default and not self._known(LEGACY):
+                os.replace(legacy, self._id_file(LEGACY))  # e.g. after a rollback to 0.8.0: keep both
+            elif not cal or cal == default:
+                legacy.unlink(missing_ok=True)
+        pending = self.state_dir / RENAME_FILE
+        try:
+            cal = pending.read_text().strip()
+        except OSError:
+            return
+        try:
+            self.google.call("PATCH", f"/calendars/{quote(cal)}", body={"summary": f"{NAME} {self.areas[0]}"},
+                             deadline=deadline)
+        except GoogleError as e:
+            if e.status not in (404, 410):
+                return  # try again next time
+        pending.unlink(missing_ok=True)
 
     def own_ids(self, deadline: float | None = None) -> dict[str, str]:
-        """The area -> id of Merlin's calendars that exist so far (none is made here)."""
-        with self._lock:
+        """The key -> id of Merlin's calendars that exist so far (none is made here): one per area, and also those
+        of areas no longer in the config or of 0.8.0 (key LEGACY), so their events can still be seen, cancelled and
+        moved."""
+        with self._locked(deadline):
             self._migrate(deadline)
-            return {a: cal for a in self.areas if (cal := self._known(a))}
+            found = {a: cal for a in self.areas if (cal := self._known(a))}
+            for path in sorted(self.state_dir.glob("calendar-id-*")):
+                key = path.name.removeprefix("calendar-id-")
+                if key not in found and (cal := self._known(key)):
+                    found[key] = cal
+            return found
 
     def own_id(self, area: str | None = None, deadline: float | None = None) -> str:
         """The id of Merlin's calendar for an area (default: the first); made once and kept in the state dir."""
         area = self._check_area(area or self.areas[0])
-        with self._lock:
+        with self._locked(deadline):
             self._migrate(deadline)
             if found := self._known(area):
                 return found
-            made = self.google.call("POST", "/calendars", body={"summary": f"{NAME} {area}",
-                                                                "timeZone": self.tz.key}, deadline=deadline)
-            new = any_to_str(made.get("id"))
-            if not new:
-                raise GoogleError("Google hat den Kalender nicht angelegt.")
-            self._keep(area, new)
-            return new
+            self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with open(self.state_dir / LOCK_FILE, "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)  # the command line may be making the same calendar
+                if found := self._known(area):
+                    return found
+                made = self.google.call("POST", "/calendars", body={"summary": f"{NAME} {area}",
+                                                                    "timeZone": self.tz.key}, deadline=deadline)
+                new = any_to_str(made.get("id"))
+                if not new:
+                    raise GoogleError("Google hat den Kalender nicht angelegt.")
+                self._keep(area, new)
+                return new
 
     def _forget(self, area: str, cal: str) -> None:
         with self._lock:
@@ -219,6 +267,7 @@ class Calendar:
         """(area, calendar id, item) of an event in one of Merlin's calendars."""
         if not isinstance(event_id, str) or not event_id.strip():
             raise GoogleError("Welcher Termin?")
+        cancelled = False
         for area, cal in self.own_ids().items():
             try:
                 item = self.google.call("GET", f"/calendars/{quote(cal)}/events/{quote(event_id.strip())}")
@@ -226,9 +275,12 @@ class Calendar:
                 if e.status not in (404, 410):
                     raise
                 continue
-            if item.get("status") == "cancelled":
-                raise GoogleError("Dieser Termin ist schon abgesagt.")
+            if item.get("status") == "cancelled":  # Google keeps a cancelled copy where an event was moved from
+                cancelled = True
+                continue
             return area, cal, item
+        if cancelled:
+            raise GoogleError("Dieser Termin ist schon abgesagt.", 410)
         raise GoogleError("Diesen Termin gibt es in Merlins Kalendern nicht. "
                           "Termine in deinen eigenen Kalendern kann ich nicht ändern.", 404)
 
@@ -245,9 +297,9 @@ class Calendar:
         was, cal, item = self._find(event_id)
         if was == area:
             raise GoogleError(f"Der Termin ist schon in „{NAME} {area}“.")
-        to = self.own_id(area)
-        moved = self.google.call("POST", f"/calendars/{quote(cal)}/events/{quote(event_id.strip())}/move",
-                                 params={"destination": to, "sendUpdates": "none"})
+        moved = self._own(area, lambda to: self.google.call(
+            "POST", f"/calendars/{quote(cal)}/events/{quote(event_id.strip())}/move",
+            params={"destination": to, "sendUpdates": "none"}))
         return self._event(moved or item, own=True, area=area)
 
     # -- reading ---------------------------------------------------------------------------------------------
