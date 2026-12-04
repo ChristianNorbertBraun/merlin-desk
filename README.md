@@ -175,6 +175,11 @@ sends invitations, and it can only change, move or cancel events in its own cale
   their areas (a list of ids gives them the default area). Calendars of other Google accounts: share them with the
   signed-in account ("See all event details") and add their ids. `timezone` defaults to Europe/Berlin.
 - The single calendar "Merlin" of 0.8.0 is renamed to "Merlin <default area>" on first use.
+- Invitations: an event someone else organised (not the signed-in account, not a calendar in `read`) is marked
+  "Einladung von außen". Its title can be written by anyone, so a title with a link, an e-mail address, code-like
+  characters, instruction-like words ("ignoriere", "Anweisung", "sende", "curl", …) or more than 100 characters is
+  replaced by a note before it reaches the agent or the digest. A heuristic that makes prompt injection harder, not
+  impossible. Descriptions, locations and guests are never read out.
 
 ## Tests
 
