@@ -15,3 +15,8 @@ publisher = "your-github-login"      # only releases published by this login are
 # [areas]
 # names = ["privat", "beruflich"]    # every task has exactly one area (these are the defaults)
 # default = "privat"                 # used when neither the owner, a rule nor the agent decides
+
+# [weather]                          # tomorrow's weather in the evening digest, from Open-Meteo (off without this)
+# place = "Berlin"                   # the name the digest shows
+# latitude = 52.52                   # where the forecast is for, in decimal degrees
+# longitude = 13.41

@@ -81,7 +81,8 @@ sends short digests. Read README.md for the whole picture before changing anythi
 - Answers to the agent stay below 50,000 characters (the chat agent moves larger tool results into a file): lists are
   paged.
 - The only outside hosts are Google's OAuth and Calendar API (`oauth2.googleapis.com`, `www.googleapis.com`), and
-  only through `merlin_desk/google.py` (no proxies, timeouts, German errors without tokens). Nothing else leaves the
-  machine. The calendar never adds guests or sends invitations: those will need a separate approval service.
+  only through `merlin_desk/google.py` (no proxies, timeouts, German errors without tokens), and Open-Meteo
+  (`api.open-meteo.com`) for tomorrow's weather, only through `merlin_desk/weather.py` and with nothing but the
+  configured coordinates and time zone. Nothing else leaves the machine. The calendar never adds guests or sends invitations: those will need a separate approval service.
 - Titles of events organised by others go through `calendar.screen()` before they leave `calendar.py`; never hand
   the agent an event's description, location or guests.

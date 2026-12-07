@@ -128,7 +128,8 @@ class TaskCommandTests(unittest.TestCase):
         (conf / "config.toml").write_text('[areas]\nnames = ["familie", "verein"]\n')
         self.assertEqual(self.ok("config-check"), "config ok (updates off, areas: familie, verein, port 8773, clients: none)\n"
                          "dashboard port 8774, login off, origin from Host\n"
-                         "calendar off (run google-login), reads: primary (familie), time zone Europe/Berlin\n")
+                         "calendar off (run google-login), reads: primary (familie), time zone Europe/Berlin\n"
+                         "weather off (no [weather])\n")
         self.assertEqual(self.ok("add", "Training"), "Angelegt #1 in Eingang (familie, Standard)\n")
         (conf / "config.toml").write_text('[areas]\nnames = ["familie"]\ndefault = "verein"\n')
         code, _, err = self.run_cli("config-check")

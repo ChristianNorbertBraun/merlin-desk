@@ -26,6 +26,7 @@ from .config import UpdateConfig
 from .store import (AREA_REASON_NAMES, LIST_NAMES, LISTS, OPEN_LISTS, DuplicateError, Page, Store, StoreError,
                     Task)
 from .version import __version__
+from .weather import Weather
 
 ADDRESS = "127.0.0.1"
 PATH = "/mcp"
@@ -177,10 +178,11 @@ class Bridge:
     """JSON-RPC and the tools. Holds no state per request; one instance serves every thread."""
 
     def __init__(self, store: Store, tokens: dict[str, str], update: UpdateConfig | None, state: Path,
-                 out: TextIO | None = None, *, clock: Callable[[], datetime], calendar: Calendar | None = None):
+                 out: TextIO | None = None, *, clock: Callable[[], datetime], calendar: Calendar | None = None,
+                 weather: Weather | None = None):
         self.store = store
         self.calendar = calendar
-        self.digests = digest.Digests(store, clock, calendar)
+        self.digests = digest.Digests(store, clock, calendar, weather)
         self.tokens = dict(tokens)
         self.update = update
         self.state = Path(state)

@@ -34,6 +34,7 @@ from . import bridge, config, dashboard, google, updater
 from .calendar import Calendar
 from .store import LIST_NAMES, OPEN_LISTS, LISTS, DuplicateError, Event, Store, StoreError, Task
 from .version import __version__
+from .weather import Weather
 
 
 def now() -> datetime:
@@ -55,6 +56,11 @@ def cmd_config_check(_: argparse.Namespace) -> int:
     signed = (paths.conf / google.TOKEN_FILE).is_file() and (paths.conf / google.CLIENT_FILE).is_file()
     reads = ", ".join(f"{c} ({a})" for c, a in cal.read) or "nothing"
     print(f"calendar {'on' if signed else 'off (run google-login)'}, reads: {reads}, time zone {cal.timezone}")
+    weather = config.load_weather(paths.config)
+    if weather is None:
+        print("weather off (no [weather])")
+    else:
+        print(f"weather for {weather.place} ({weather.latitude}, {weather.longitude})")
     return 0
 
 
@@ -70,6 +76,14 @@ def make_calendar(paths: config.Paths) -> Calendar | None:
     cfg = config.load_calendar(paths.config).with_areas(areas)
     return Calendar(google.Google(google.load_client(client_file), token_file), paths.state, cfg.read,
                     (areas.default, *(a for a in areas.names if a != areas.default)), cfg.timezone)
+
+
+def make_weather(paths: config.Paths) -> Weather | None:
+    """Tomorrow's weather for the evening digest, or None without a [weather] section."""
+    cfg = config.load_weather(paths.config)
+    if cfg is None:
+        return None
+    return Weather(cfg.place, cfg.latitude, cfg.longitude, config.load_calendar(paths.config).timezone)
 
 
 def cmd_google_login(a: argparse.Namespace) -> int:
@@ -130,6 +144,7 @@ def cmd_serve(_: argparse.Namespace) -> int:
     desk = config.load_dashboard(paths.config, server)
     update = config.load_update(paths.config)
     desk_token = paths.dashboard_token()
+    weather = make_weather(paths)
     with open_store() as store:
         try:
             try:
@@ -138,7 +153,7 @@ def cmd_serve(_: argparse.Namespace) -> int:
                 print(f"calendar off: {e}", file=sys.stderr)
                 cal = None
             mcp = bridge.Bridge(store, tokens, update, paths.state, clock=lambda: datetime.now().astimezone(),
-                                calendar=cal)
+                                calendar=cal, weather=weather)
             httpd = bridge.listen(mcp, server.port)
         except OSError as e:
             print(f"cannot listen on {bridge.ADDRESS}:{server.port}: {type(e).__name__}", file=sys.stderr)

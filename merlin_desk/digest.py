@@ -17,6 +17,7 @@ from typing import Callable
 from .calendar import when, where
 from .google import GoogleError
 from .store import LIST_NAMES, MAX_LIMIT, OPEN_LISTS, STAMP, Store, Task
+from .weather import WeatherError
 
 CALENDAR_BUDGET = 8  # seconds
 
@@ -90,10 +91,11 @@ def md(text: str) -> str:
 
 
 class Digests:
-    def __init__(self, store: Store, clock: Callable[[], datetime], calendar=None):
+    def __init__(self, store: Store, clock: Callable[[], datetime], calendar=None, weather=None):
         self.store = store
         self.clock = clock
         self.calendar = calendar  # merlin_desk.calendar.Calendar or None: today's events in the morning
+        self.weather = weather  # merlin_desk.weather.Weather or None: tomorrow's weather in the evening
 
     def build(self, kind: str) -> str:
         if kind not in KINDS:
@@ -188,18 +190,29 @@ class Digests:
         e = timed[0]
         return Section(("", f"Montag, erster Termin: {when(e, monday)} {e.title} ({where(e)})"), (), 0)
 
+    def _weather_tomorrow(self) -> Section | None:
+        """One line with tomorrow's weather at the configured place, or None without one."""
+        if self.weather is None:
+            return None
+        day = self.weather.clock().date() + timedelta(days=1)
+        try:
+            text = self.weather.forecast(day).text()
+        except WeatherError as e:
+            text = str(e)
+        except Exception as e:  # the tasks must still come; only the error's type goes to the log
+            print(f"weather error type={type(e).__name__}", file=sys.stderr, flush=True)
+            text = "gerade nicht abrufbar"
+        return Section(("", f"Wetter morgen in {self.weather.place}: {text}"), (), 0)
+
     def evening(self) -> str:
         page = self.store.list("naechste", order="oldest", limit=MAX_LIMIT)
-        if page.total:
-            sections = [Section((f"Offen in Nächste Schritte: {page.total}",),
-                                tuple(self._line(t) for t in page.items), page.total)]
+        sections = [s for s in (self._weather_tomorrow(), self._day(1, "Morgen")) if s is not None]
+        if page.total:  # after the weather and the calendar, like the morning
+            sections.append(Section(("", f"Offen in Nächste Schritte: {page.total}"),
+                                    tuple(self._line(t) for t in page.items), page.total))
         else:
-            sections = [Section(("Keine offenen nächsten Schritte.",), (), 0)]
-        tomorrow = self._day(1, "Morgen")
-        if tomorrow is not None:  # first, like the morning; then a blank line before the tasks
-            sections[0] = Section(("",) + sections[0].heading, sections[0].items, sections[0].total)
-            sections.insert(0, Section(tomorrow.heading[1:], tomorrow.items, tomorrow.total))
-        return fit(["Guten Abend!", ""], sections, ["", EVENING_QUESTION])
+            sections.append(Section(("", "Keine offenen nächsten Schritte."), (), 0))
+        return fit(["Guten Abend!"], sections, ["", EVENING_QUESTION])
 
     def weekly(self) -> str:
         inbox = self.store.list("eingang", order="oldest", limit=INBOX_SHOWN)
