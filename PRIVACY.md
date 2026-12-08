@@ -20,7 +20,7 @@ It never adds guests, never sends invitations, and never changes or deletes even
 - Event data is read when needed and shown to the owner: in his chat assistant and in a short morning message. It
   is not stored, sold, shared or used for advertising, and it is not sent anywhere except to the owner.
 - merlin-desk talks to no service other than Google's sign-in and Calendar API and, when its owner configures a
-  place for the weather, Open-Meteo's forecast API. That request carries only the place's coordinates and time zone,
+  place for the weather, Open-Meteo's forecast API. That request carries only the place's coordinates (rounded to about a kilometre) and time zone,
   never calendar or Google data.
 - Use of information received from Google APIs adheres to the Google API Services User Data Policy, including the
   Limited Use requirements.

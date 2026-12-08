@@ -1,7 +1,8 @@
 """Tomorrow's weather for the evening digest, from Open-Meteo (no account, no key).
 
 Every request goes to `https://api.open-meteo.com` only, without proxies and with a short timeout. It carries
-nothing but the configured coordinates and the time zone. Errors become `WeatherError` with a German message that
+nothing but the configured coordinates, rounded to two decimals (about a kilometre; the forecast grid is no finer),
+and the time zone. Errors become `WeatherError` with a German message that
 carries no address or body; nothing here logs.
 """
 from __future__ import annotations
@@ -37,6 +38,11 @@ CODES = {
     85: "Schneeschauer", 86: "starke Schneeschauer",
     95: "Gewitter", 96: "Gewitter mit Hagel", 99: "Gewitter mit Hagel",
 }
+# one emoji per group of codes (first code, last code, emoji); UNKNOWN for a code not in CODES
+EMOJI = ((0, 0, "☀️"), (1, 1, "🌤️"), (2, 2, "⛅"), (3, 3, "☁️"), (45, 48, "🌫️"), (51, 57, "🌦️"),
+         (61, 67, "🌧️"), (71, 77, "🌨️"), (80, 82, "🌦️"), (85, 86, "🌨️"), (95, 99, "⛈️"))
+UNKNOWN = "🌡️"
+RAIN = "☔"  # the chance of any precipitation, snow too
 
 
 class WeatherError(Exception):
@@ -67,15 +73,21 @@ class Forecast:
     high: float
     rain: int | None  # the highest chance of precipitation in percent
 
+    def emoji(self) -> str:
+        """The sky as one emoji, for the start of the line."""
+        if self.code in CODES:
+            return next(e for first, last, e in EMOJI if first <= self.code <= last)
+        return UNKNOWN
+
     def text(self) -> str:
-        """For example "bedeckt, 2 bis 7 °C, Regenrisiko 40 %"."""
+        """For example "bedeckt, 2 bis 7 °C, ☔ 40 %"."""
         parts = []
         if self.code is not None and self.code in CODES:
             parts.append(CODES[self.code])
         low, high = round(self.low), round(self.high)
         parts.append(f"{low} °C" if low == high else f"{low} bis {high} °C")
         if self.rain is not None:
-            parts.append(f"Regenrisiko {self.rain} %")
+            parts.append(f"{RAIN} {self.rain} %")
         return ", ".join(parts)
 
 
@@ -91,7 +103,7 @@ class Weather:
 
     def forecast(self, day: date) -> Forecast:
         url = API + "?" + urllib.parse.urlencode({
-            "latitude": f"{self.latitude:.4f}", "longitude": f"{self.longitude:.4f}", "timezone": self.tz,
+            "latitude": f"{self.latitude:.2f}", "longitude": f"{self.longitude:.2f}", "timezone": self.tz,
             "daily": "weather_code,temperature_2m_min,temperature_2m_max,precipitation_probability_max",
             "start_date": day.isoformat(), "end_date": day.isoformat()})
         status, raw = self.transport(url, TIMEOUT)

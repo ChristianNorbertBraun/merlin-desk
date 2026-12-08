@@ -95,7 +95,7 @@ class Digests:
         self.store = store
         self.clock = clock
         self.calendar = calendar  # merlin_desk.calendar.Calendar or None: today's events in the morning
-        self.weather = weather  # merlin_desk.weather.Weather or None: tomorrow's weather in the evening
+        self.weather = weather  # merlin_desk.weather.Weather or None: tomorrow's weather (evening, review)
 
     def build(self, kind: str) -> str:
         if kind not in KINDS:
@@ -196,13 +196,14 @@ class Digests:
             return None
         day = self.weather.clock().date() + timedelta(days=1)
         try:
-            text = self.weather.forecast(day).text()
+            forecast = self.weather.forecast(day)
+            line = f"{forecast.emoji()} Morgen in {self.weather.place}: {forecast.text()}"
         except WeatherError as e:
-            text = str(e)
+            line = f"Wetter morgen in {self.weather.place}: {e}"
         except Exception as e:  # the tasks must still come; only the error's type goes to the log
             print(f"weather error type={type(e).__name__}", file=sys.stderr, flush=True)
-            text = "gerade nicht abrufbar"
-        return Section(("", f"Wetter morgen in {self.weather.place}: {text}"), (), 0)
+            line = f"Wetter morgen in {self.weather.place}: gerade nicht abrufbar"
+        return Section(("", line), (), 0)
 
     def evening(self) -> str:
         page = self.store.list("naechste", order="oldest", limit=MAX_LIMIT)
@@ -219,10 +220,8 @@ class Digests:
         waiting = self.store.list("warten", order="waiting", limit=MAX_LIMIT)
         someday = self.store.list("irgendwann", order="oldest", limit=SOMEDAY_SHOWN)
         done = self.store.counts(closed_days=DONE_DAYS_WEEKLY)["erledigt"]
-        sections = []
-        monday = self._first_on_monday()
-        if monday is not None:
-            sections.append(monday)
+        # the review replaces Sunday's evening digest, so it carries tomorrow's weather too
+        sections = [s for s in (self._weather_tomorrow(), self._first_on_monday()) if s is not None]
         if inbox.total:
             sections.append(Section(("", f"Eingang ({inbox.total}), die ältesten zuerst:"),
                                     tuple(self._line(t) for t in inbox.items), inbox.total))

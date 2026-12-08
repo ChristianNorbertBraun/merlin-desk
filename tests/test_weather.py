@@ -47,23 +47,40 @@ class ForecastTests(unittest.TestCase):
         fake = FakeTransport()
         forecast = berlin(fake).forecast(date(2026, 12, 8))
         self.assertEqual(forecast, Forecast(date(2026, 12, 8), 3, 1.6, 7.4, 40))
-        self.assertEqual(forecast.text(), "bedeckt, 2 bis 7 °C, Regenrisiko 40 %")
+        self.assertEqual(forecast.text(), "bedeckt, 2 bis 7 °C, ☔ 40 %")
+        self.assertEqual(forecast.emoji(), "☁️")
         [(url, timeout)] = fake.urls
         self.assertEqual(timeout, weather.TIMEOUT)
         parts = urllib.parse.urlsplit(url)
         self.assertEqual((parts.scheme, parts.hostname, parts.path), ("https", "api.open-meteo.com", "/v1/forecast"))
         query = {k: v[0] for k, v in urllib.parse.parse_qs(parts.query).items()}
-        self.assertEqual(query, {"latitude": "52.5200", "longitude": "13.4100", "timezone": "Europe/Berlin",
+        self.assertEqual(query, {"latitude": "52.52", "longitude": "13.41", "timezone": "Europe/Berlin",
                                  "daily": "weather_code,temperature_2m_min,temperature_2m_max,"
                                           "precipitation_probability_max",
                                  "start_date": "2026-12-08", "end_date": "2026-12-08"})
 
     def test_texts_without_some_values(self):
         self.assertEqual(Forecast(date(2026, 12, 8), 71, -3.4, -0.6, None).text(), "leichter Schneefall, -3 bis -1 °C")
-        self.assertEqual(Forecast(date(2026, 12, 8), None, 4.2, 4.4, 0).text(), "4 °C, Regenrisiko 0 %")
-        self.assertEqual(Forecast(date(2026, 12, 8), 42, 1, 2, 5).text(), "1 bis 2 °C, Regenrisiko 5 %")
+        self.assertEqual(Forecast(date(2026, 12, 8), None, 4.2, 4.4, 0).text(), "4 °C, ☔ 0 %")
+        self.assertEqual(Forecast(date(2026, 12, 8), 42, 1, 2, 5).text(), "1 bis 2 °C, ☔ 5 %")
         fake = FakeTransport(body=answer(code=None, rain=None))
         self.assertEqual(berlin(fake).forecast(date(2026, 12, 8)).text(), "2 bis 7 °C")
+
+    def test_every_known_code_has_an_emoji_and_an_unknown_one_a_neutral_one(self):
+        day = date(2026, 12, 8)
+        for code in weather.CODES:
+            with self.subTest(code=code):
+                self.assertNotEqual(Forecast(day, code, 1, 2, None).emoji(), weather.UNKNOWN)
+        self.assertEqual([Forecast(day, c, 1, 2, None).emoji() for c in (0, 2, 48, 55, 65, 77, 81, 86, 99)],
+                         ["☀️", "⛅", "🌫️", "🌦️", "🌧️", "🌨️", "🌦️", "🌨️", "⛈️"])
+        for code in (42, None, 4, 100):
+            self.assertEqual(Forecast(day, code, 1, 2, None).emoji(), weather.UNKNOWN)
+
+    def test_the_request_rounds_the_coordinates_to_two_decimals(self):
+        fake = FakeTransport()
+        Weather("Zuhause", 52.516275, 13.377704, transport=fake).forecast(date(2026, 12, 8))
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(fake.urls[0][0]).query)
+        self.assertEqual((query["latitude"], query["longitude"]), (["52.52"], ["13.38"]))
 
     def test_failures_are_german_and_carry_no_details(self):
         for fake, message in ((FakeTransport(status=500), "gerade nicht abrufbar"),
@@ -138,7 +155,8 @@ class ConfigTests(unittest.TestCase):
                 Path(d, "merlin-desk").mkdir()
                 Path(d, "merlin-desk", "config.toml").write_text(paths.config.read_text())
                 self.assertEqual(cli.main(["config-check"]), 0)
-            self.assertEqual(out.getvalue().splitlines()[-1], "weather for Wien (48.21, 16.37)")
+            self.assertEqual(out.getvalue().splitlines()[-1], "weather for Wien")
+            self.assertNotIn("48.21", out.getvalue())
 
 
 class EveningTests(unittest.TestCase):
@@ -158,7 +176,7 @@ class EveningTests(unittest.TestCase):
         self.assertEqual(self.evening(berlin(fake)), "\n".join([
             "Guten Abend!",
             "",
-            "Wetter morgen in Berlin: bedeckt, 2 bis 7 °C, Regenrisiko 40 %",
+            "☁️ Morgen in Berlin: bedeckt, 2 bis 7 °C, ☔ 40 %",
             "",
             "Offen in Nächste Schritte: 1",
             f"• #{t.id} Steuer machen (privat)",
@@ -172,7 +190,7 @@ class EveningTests(unittest.TestCase):
         fake = FakeTransport(body=answer(day="2026-12-09"))
         text = Digests(self.store, lambda: late, weather=berlin(fake, late)).evening()
         self.assertIn("start_date=2026-12-09", fake.urls[0][0])
-        self.assertIn("Wetter morgen in Berlin: bedeckt", text)
+        self.assertIn("☁️ Morgen in Berlin: bedeckt", text)
 
     def test_a_failure_still_gives_the_tasks(self):
         self.store.add("Steuer machen", list="naechste", source="cli")
@@ -186,6 +204,17 @@ class EveningTests(unittest.TestCase):
         self.assertNotIn("secret", text + err.getvalue())
         self.assertEqual(err.getvalue(), "weather error type=RuntimeError\n")
 
+    def test_the_sunday_review_starts_with_it_too(self):
+        fake = FakeTransport(body=answer(code=73, low=-3.4, high=-0.6, rain=80))
+        lines = Digests(self.store, lambda: EVENING, weather=berlin(fake)).weekly().split("\n")
+        self.assertEqual(lines[:4],
+                         ["Wochenrückblick", "", "🌨️ Morgen in Berlin: Schneefall, -3 bis -1 °C, ☔ 80 %", ""])
+        self.assertIn("start_date=2026-12-08", fake.urls[0][0])
+        failed = Digests(self.store, lambda: EVENING,
+                         weather=berlin(FakeTransport(status=503))).weekly().split("\n")
+        self.assertEqual(failed[2], "Wetter morgen in Berlin: gerade nicht abrufbar")
+        self.assertEqual(failed[3:], Digests(self.store, lambda: EVENING).weekly().split("\n")[1:])
+
     def test_without_weather_the_evening_is_unchanged(self):
         self.assertEqual(self.evening(None), "Guten Abend!\n\nKeine offenen nächsten Schritte.\n\n"
                                              "Was beschäftigt dich, was steht morgen an? Antworte einfach hier.")
@@ -197,7 +226,7 @@ class EveningTests(unittest.TestCase):
                            source="cli", force=True)
         text = self.evening(berlin(FakeTransport()))
         self.assertLessEqual(units(text), MESSAGE_LIMIT)
-        self.assertIn("Wetter morgen in Berlin: bedeckt", text)
+        self.assertIn("☁️ Morgen in Berlin: bedeckt", text)
         self.assertTrue(text.endswith("Antworte einfach hier."))
 
     def test_the_bridge_hands_it_to_the_digests(self):

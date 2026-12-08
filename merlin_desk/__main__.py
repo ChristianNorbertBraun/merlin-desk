@@ -60,7 +60,7 @@ def cmd_config_check(_: argparse.Namespace) -> int:
     if weather is None:
         print("weather off (no [weather])")
     else:
-        print(f"weather for {weather.place} ({weather.latitude}, {weather.longitude})")
+        print(f"weather for {weather.place}")  # the coordinates stay in the config
     return 0
 
 
