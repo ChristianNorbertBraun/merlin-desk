@@ -36,8 +36,8 @@ Due dates, a "today" list and projects are left out on purpose. In GTD a date be
   description, and the area rules.
 - **Dashboard**: one page per list with counts, a capture bar at the bottom, a tap to tick a task off or move it. No
   script, reachable only on the tailnet, installable on the iPhone home screen.
-- **Digests**: the Next Actions in the morning, the open ones and "what's on your mind?" in the evening, and a weekly
-  review on Sunday. Plain text from the store, no model involved.
+- **Digests**: the Next Actions in the morning, tomorrow's weather, the open ones and "what's on your mind?" in the
+  evening, and a weekly review (with the weather too) on Sunday. Plain text from the store, no model involved.
 
 ## The MCP endpoint
 
@@ -113,8 +113,8 @@ MCP port for any client token (without one: 401):
 | Route | What it says |
 |---|---|
 | `GET /digest/morning` | greeting with the weekday, Nächste Schritte grouped by area, then "Eingang: N zu sortieren · Warten auf: N" |
-| `GET /digest/evening` | the open Nächste Schritte (count and list) and "Was beschäftigt dich, was steht morgen an?" |
-| `GET /digest/weekly` | Wochenrückblick: Eingang oldest first (10), Warten auf longest first with the days, Irgendwann/Vielleicht (count and the 3 oldest), done in the last 7 days |
+| `GET /digest/evening` | tomorrow's weather (with `[weather]`) and events (with the calendar), the open Nächste Schritte (count and list) and "Was beschäftigt dich, was steht morgen an?" |
+| `GET /digest/weekly` | Wochenrückblick: tomorrow's weather (with `[weather]`), Eingang oldest first (10), Warten auf longest first with the days, Irgendwann/Vielleicht (count and the 3 oldest), done in the last 7 days |
 | `GET /digest/markdown` | a read-only Markdown copy of all open lists and Erledigt of the last 30 days |
 
 The three messages stay below 3800 UTF-16 units (`MESSAGE_LIMIT` in `merlin_desk/digest.py`): a Telegram message
@@ -136,6 +136,23 @@ endpoint, http on a loopback address with the port), `token` (a client token, fo
 `token-digest`) and, for `desk-markdown.py`, `markdown_path`. The script prints the digest; `desk-markdown.py`
 writes the file atomically and prints nothing. On any error it prints one German line and exits 1. On Sunday
 evening the weekly digest runs instead of the evening one; that is a schedule on the Hermes side.
+
+## Weather
+
+With a `[weather]` section the evening digest and the Sunday review start with tomorrow's weather at one place, for
+example "☁️ Morgen in Berlin: bedeckt, 2 bis 7 °C, ☔ 40 %" (☔ is the chance of rain or snow). The forecast comes
+from [Open-Meteo](https://open-meteo.com/) (no account, no key); the request carries only the coordinates, rounded
+to two decimals (about a kilometre), and the `[calendar] timezone`, which also decides what "tomorrow" is. When Open-Meteo cannot be reached the line says
+"gerade nicht abrufbar" and the rest of the digest comes as usual. Without the section nothing is fetched.
+
+```toml
+[weather]
+place = "Berlin"      # the name the digest shows
+latitude = 52.52      # decimal degrees, for example from the address bar of openstreetmap.org
+longitude = 13.41
+```
+
+`python3 -m merlin_desk config-check` shows the place's name. Restart the service after a change.
 
 ## Command line
 

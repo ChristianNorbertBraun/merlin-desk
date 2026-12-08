@@ -30,6 +30,11 @@ config.toml:
                                      # (a list of ids gives them all the default area; default: his main calendar)
     timezone = "Europe/Berlin"       # for events without a time zone and for "today"
 
+    [weather]                        # tomorrow's weather in the evening digest (off without this section)
+    place = "Berlin"                 # the name the digest shows
+    latitude = 52.52                 # where the forecast is for (decimal degrees)
+    longitude = 13.41
+
 Credentials, one file each (mode 600): token-<client> (the bearer token of a chat client), dashboard-token (the
 secret path of the dashboard, made on its first start), google-client.json (the OAuth client, a "Desktop app") and
 google-token (the refresh token, written by `google-login`).
@@ -276,6 +281,32 @@ def load_calendar(path: Path) -> CalendarConfig:
     except Exception:
         raise ConfigError("[calendar] timezone must be a time zone name like Europe/Berlin") from None
     return CalendarConfig(tuple(read.items()), tz)
+
+
+@dataclass(frozen=True)
+class WeatherConfig:
+    place: str
+    latitude: float
+    longitude: float
+
+
+def load_weather(path: Path) -> WeatherConfig | None:
+    """The [weather] section, or None when the evening digest shows no weather."""
+    section = _table(_load(path), "weather")
+    if section is None:
+        return None
+    place = section.get("place")
+    if (not isinstance(place, str) or not 1 <= len(place.strip()) <= 60
+            or any(not ch.isprintable() for ch in place)):
+        raise ConfigError("[weather] place must be a name of at most 60 characters on one line")
+    coords = []
+    for key, bound in (("latitude", 90), ("longitude", 180)):
+        value = section.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not -bound <= value <= bound:
+            raise ConfigError(f"[weather] {key} must be a number from -{bound} to {bound}")
+        coords.append(float(value))
+    return WeatherConfig(place.strip(), *coords)
+
 
 def load_token(path: Path) -> str:
     try:
