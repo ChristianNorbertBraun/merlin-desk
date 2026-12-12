@@ -112,6 +112,43 @@ origin = "https://merlin.example.ts.net:8444" # the address in the phone's addre
 Set `origin`: a change (a POST) is accepted only from that origin, and the proxy may pass another `Host` to the
 service. Without it a POST is accepted only when its `Origin` matches the `Host` header.
 
+## Settings: who may do what
+
+The dashboard has a second page, "Einstellungen" (a link under the capture bar), that shows the rights of all your
+services in one place: for every chat client the tools it may use at every service, each with its class, and for every
+service the credentials it holds (name, kind, there or missing, the day it last changed). It is a view only. Rights are
+changed in the config of the service they belong to.
+
+Every service writes its own report at every start, into one shared directory; merlin-desk writes one too and reads
+them all for the page:
+
+```toml
+[access]
+dir = "/srv/agent-access"   # merlin-desk writes merlin-desk.json here and reads the others
+services = { bachman = "bachman", jared = "jared", gregory = "gregory", anton = "anton", "merlin-desk" = "merlin-desk" }
+                            # the reports the page shows: file name (without .json) = the unix user that must own it
+```
+
+Create the directory once as root, writable for every service user but with the sticky bit, so that no user can replace
+another user's file: `sudo install -d -m 1777 /srv/agent-access`.
+
+A report is input from another user of the machine, so the page trusts none of it: a file is shown only when it is a
+regular file that belongs to the unix user named for it, it is read up to a size limit and checked field by field, and
+every value goes into the page as text. A report that is missing, belongs to someone else or does not pass the check
+shows up as one sentence that says so; nothing of its content is shown. The same sentence appears when another
+user of the machine created a file with a service's name first: the service then cannot write its report (it says
+so in its log) until that file is removed. `python3 -m merlin_desk access` prints
+merlin-desk's own report.
+
+A report never contains a secret, a path or an id from the private config (no calendar id, no login). The classes:
+
+| Class | Shown as | Meaning | merlin-desk's tools |
+|---|---|---|---|
+| `own-read` | liest Eigenes | Returns only what you and the people working with you wrote | `aufgaben_liste`, `aufgaben_finden`, `bereich_regeln`, `desk_update_check` |
+| `foreign-read` | liest Fremdtext | Returns text that strangers can influence | `termine` (invitations from outside, screened) |
+| `internal-write` | ändert intern | Changes something only you see | the other nine tools |
+| `outward-write` | schreibt nach außen | Others can see the result, or it cannot be taken back | none |
+
 ## Digests
 
 Short German texts, built from the store with no model involved, as plain text (`text/plain; charset=utf-8`) on the
