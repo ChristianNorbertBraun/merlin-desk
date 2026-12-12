@@ -34,8 +34,9 @@ Due dates, a "today" list and projects are left out on purpose. In GTD a date be
 
 - **Tools** (German names, for the chat agent): list, add (one or several), move between lists, change, find by
   description, and the area rules.
-- **Dashboard**: one page per list with counts, a capture bar at the bottom, a tap to tick a task off or move it. No
-  script, reachable only on the tailnet, installable on the iPhone home screen.
+- **Dashboard**: one page per list with counts, a capture bar at the bottom, a "+" on every list, a tap to tick a
+  task off or move it, drag and drop between the lists on a desktop. Works without script, reachable only on the
+  tailnet, installable on the iPhone home screen.
 - **Digests**: the Next Actions in the morning, tomorrow's weather, the open ones and "what's on your mind?" in the
   evening, and a weekly review (with the weather too) on Sunday. Plain text from the store, no model involved.
 
@@ -77,11 +78,17 @@ the port and the clients it found.
 differ from the MCP port, and a busy port stops the service with a config error). One page per list (Eingang,
 Nächste Schritte, Warten auf, Irgendwann/Vielleicht, and Erledigt of the last 30 days) with counts, a filter by area,
 a capture bar at the bottom edge that captures into Eingang (the area rules decide unless the owner picks an area),
+a "+" at the top of every open list that unfolds a form adding a task straight into that list (Warten auf asks for
+the person),
 and per task a round tick that marks it done plus a "⋯" menu to move it, wait on someone, switch its area or edit its title and description (addresses in a description become links that open in a new tab without a referrer). A likely duplicate is shown as "schon da: …"
 with a button to add it anyway. After a task is ticked off or dropped (Verwerfen) the page offers "Rückgängig" for
 15 minutes, which puts it back where it was (in Warten auf with the same person and date). Nothing is deleted.
 
-The page has no script at all, works at 375 px width, follows light and dark mode and can be added to the iPhone
+On screens from 900 px width the lists stand side by side as a board, and a task can be dragged into another list:
+the drop sends the same request as the buttons of the "⋯" menu (onto Erledigt it ticks the task off, onto Warten auf
+it asks for the person, out of Erledigt it reopens the task). There is no order inside a list, so nothing is sorted
+by dragging. This is the page's only script: one file of its own (`desk.js` under the path token), allowed by
+`script-src 'self'`; there is no inline script, and everything else works without it. The page works at 375 px width, follows light and dark mode and can be added to the iPhone
 home screen (web app manifest and icons). Every page lives under a secret path token, made on the first start in
 `~/.config/merlin-desk/dashboard-token` (mode 600); any other path gets an empty 404. The log has one line per
 request with the page name and the status, never the token or task text.

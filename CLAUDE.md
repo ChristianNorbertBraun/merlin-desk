@@ -67,8 +67,14 @@ sends short digests. Read README.md for the whole picture before changing anythi
   on the owner's tailnet. Every request must carry the secret path token, and when `[dashboard] login` is set, the
   `Tailscale-User-Login` header must equal it (tailscale serve sets that header and strips it from clients; the path
   token is still needed because other users of the machine can reach loopback). Requests that change something are
-  POST, must pass an `Origin` check, and answer with a redirect. The page is server-rendered HTML with no script,
-  a strict Content-Security-Policy, mobile first, and a web app manifest so it can live on the iPhone home screen.
+  POST, must pass an `Origin` check, and answer with a redirect. The page is server-rendered HTML that works
+  without script, with a strict Content-Security-Policy, mobile first, and a web app manifest so it can live on the
+  iPhone home screen. The only script is the dashboard's own file `desk.js` (`SCRIPT` in `dashboard.py`: dragging a
+  task into another list on wide screens), allowed by `script-src 'self'`. Never inline script, event attributes or
+  `unsafe-inline` for scripts: task text must never be able to run. The script only enhances: it submits the forms
+  the page already has (no fetch, no state of its own), and every feature must also work without it. The unit
+  tests cannot run it: a change to `SCRIPT` needs a run in a real browser (drag between lists, onto Warten auf,
+  onto and out of Erledigt, the "+") before it is merged.
 - **Digests** (morning, evening, Sunday review): plain German text, built from the store with no model involved, for
   a script that Hermes cron runs. They are short and never exceed what fits one Telegram message (4096 characters).
 
