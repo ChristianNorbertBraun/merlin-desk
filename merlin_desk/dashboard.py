@@ -1,7 +1,10 @@
 """The dashboard for the owner: one server-rendered page with all five lists as swipeable panels, on 127.0.0.1,
 reached through `tailscale serve`.
 
-No script anywhere: every change is a plain form (POST, then a 303 redirect back to the page). Every page lives
+Every change is a plain form (POST, then a 303 redirect back to the page), and the page works without script. One
+script file of its own (`desk.js`, see SCRIPT) adds dragging a task into another list on wide screens: a drop
+submits the same form as the buttons of the "⋯" menu. No inline script, ever: the policy allows only that file, so
+text in a task can never run. Every page lives
 under a secret path token (`dashboard-token` in the config directory), because other users of the machine can reach
 loopback; when `[dashboard] login` is set the `Tailscale-User-Login` header (set by tailscale serve and stripped
 from what clients send) must equal it. A POST must come from the dashboard's own origin.
@@ -48,8 +51,9 @@ ICONS = {"apple-touch-icon.png": 180, "icon-192.png": 192, "icon-512.png": 512}
 THEME = "#2f5d50"
 THEME_DARK = "#121614"
 
-CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; form-action 'self'; "
-       "base-uri 'none'; frame-ancestors 'none'")
+CSP = ("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; "
+       "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+SCRIPT_NAME = "desk.js"
 SECURITY_HEADERS = (
     ("Content-Security-Policy", CSP),
     ("Cache-Control", "no-store"),
@@ -67,6 +71,7 @@ SHORT_NAMES = {"eingang": "Eingang", "naechste": "Nächste Schritte", "warten": 
 EMPTY = {"eingang": "Eingang ist leer", "naechste": "Keine nächsten Schritte", "warten": "Du wartest auf niemanden",
          "irgendwann": "Nichts für irgendwann", "erledigt": f"In den letzten {DONE_DAYS} Tagen nichts erledigt"}
 CLOSED_WORDS = {"erledigt": "erledigt", "verworfen": "verworfen"}
+NEW_LISTS = ("eingang", "naechste", "warten", "irgendwann")  # the lists with a "+" in their header
 
 
 def esc(value: object) -> str:
@@ -226,10 +231,15 @@ class Dashboard:
         title = fields.get("titel", "")
         chosen = fields.get("bereich", "auto") or "auto"
         area, reason = (None, None) if chosen == "auto" else (chosen, "gesagt")
-        r = self.store.add(title, area=area, area_reason=reason, source=SOURCE, force=fields.get("trotzdem") == "1")
+        liste = fields.get("liste", "eingang")  # the "+" of a list names it; the store refuses any other value
+        person = fields.get("person", "") if liste == "warten" else None
+        r = self.store.add(title, list=liste, person=person, area=area, area_reason=reason, source=SOURCE,
+                           force=fields.get("trotzdem") == "1")
         if not r.created:
             d = r.duplicate_of
-            again = Action("Trotzdem anlegen", "neu", (("titel", title), ("bereich", chosen), ("trotzdem", "1")))
+            again = (("titel", title), ("bereich", chosen), ("liste", liste), ("trotzdem", "1"))
+            again += (("person", person),) if person is not None else ()
+            again = Action("Trotzdem anlegen", "neu", again)
             return Note(f"schon da: #{d.id} {d.title} ({LIST_NAMES[d.list]})", action=again)
         why = f"Regel „{r.rule.phrase}“" if r.area_reason == "regel" else AREA_REASON_NAMES[r.area_reason]
         return Note(f"Angelegt in {LIST_NAMES[r.task.list]}: {r.task.title} ({r.task.area}, {why})", fresh=r.task.id)
@@ -303,11 +313,11 @@ class Dashboard:
             rows.sort(key=lambda r: (getattr(r[0], by) or "", r[0].id), reverse=True)
         head = (f'<header class="head"><h2 id="t-{name}">{esc(LIST_NAMES[name])}<span class="n">{counts[name]}</span>'
                 f"</h2>{self._filter(back)}</header>")
-        body = ""
+        body = self._new_form(Back(name, back.area, 1)) if name in NEW_LISTS else ""
         if rows:
             items = "".join(self._leaving(t, note.leaving_to) if kind == "leaving" else self._task(t, back, kind)
                             for t, kind in rows)
-            body = f'<ul class="tasks">{items}</ul>'
+            body += f'<ul class="tasks">{items}</ul>'
         if not tasks.items:  # also after the last task left: the message shows once its row has folded away
             empty = "Keine Aufgaben auf dieser Seite" if page > 1 and tasks.total > 0 else EMPTY[name]
             late = " late" if rows else ""
@@ -343,6 +353,7 @@ class Dashboard:
             f'<link rel="apple-touch-icon" href="{esc(self.url("apple-touch-icon.png"))}">',
             f'<link rel="icon" type="image/png" sizes="192x192" href="{esc(self.url("icon-192.png"))}">',
             f"<style>{STYLE}</style>",
+            f'<script src="{esc(self.url(SCRIPT_NAME))}" defer></script>',
         ])
         return (f'<!doctype html><html lang="de"><head>{head}</head><body><main>{body}</main>{dock}</body></html>'
                 ).encode()
@@ -355,16 +366,33 @@ class Dashboard:
     def _hidden(name: str, value: object) -> str:
         return f'<input type="hidden" name="{esc(name)}" value="{esc(value)}">'
 
-    def _add_form(self, back: Back) -> str:
+    def _area_radios(self) -> str:
         choices = [("auto", "Automatisch")] + [(a, a.capitalize()) for a in self.areas]
         radios = "".join(
             f'<label><input type="radio" name="bereich" value="{esc(value)}"{" checked" if value == "auto" else ""}>'
             f"<span>{esc(label)}</span></label>" for value, label in choices)
+        return f'<fieldset class="areas"><legend class="sr">Bereich</legend>{radios}</fieldset>'
+
+    def _new_form(self, back: Back) -> str:
+        """The "+" at the top of a list: it unfolds a form that adds a task straight into that list."""
+        name = SHORT_NAMES[back.liste]
+        person = ('<input type="text" name="person" required maxlength="100" autocomplete="off" '
+                  'placeholder="Auf wen?" aria-label="Auf wen wird gewartet?">' if back.liste == "warten" else "")
+        return (f'<details class="new"><summary aria-label="Neue Aufgabe in {esc(name)}">+</summary>'
+                f'<div class="menu"><form class="add" method="post" action="{esc(self.url("neu"))}">'
+                f'{self._back_fields(back)}{self._hidden("liste", back.liste)}'
+                '<input type="text" name="titel" required maxlength="200" enterkeyhint="done" '
+                f'autocomplete="off" placeholder="Neue Aufgabe" aria-label="Titel">{person}'
+                f'{self._area_radios()}<button class="primary" type="submit">Anlegen</button>'
+                "</form></div></details>")
+
+    def _add_form(self, back: Back) -> str:
+        radios = self._area_radios()
         return (f'<form class="add" method="post" action="{esc(self.url("neu"))}">{self._back_fields(back)}'
                 '<div class="compose"><input type="text" name="titel" required maxlength="200" enterkeyhint="done" '
                 'autocomplete="off" placeholder="Neue Aufgabe" aria-label="Neue Aufgabe">'
                 '<button class="primary" type="submit">Erfassen</button></div>'
-                f'<fieldset class="areas"><legend class="sr">Bereich</legend>{radios}</fieldset></form>')
+                f"{radios}</form>")
 
     def _note(self, note: Note, back: Back) -> str:
         out = f'<div class="flash{" error" if note.error else ""}" role="status"><p>{esc(note.text)}</p>'
@@ -501,7 +529,7 @@ border-radius:10px;border:1px solid var(--line);color:var(--text-2);text-decorat
 .lists a.here{background:var(--text);color:var(--page);border-color:transparent}
 .pager{display:flex;align-items:stretch;min-height:calc(100dvh - 52px - max(16px,env(safe-area-inset-top)));overflow-x:auto;scroll-snap-type:x mandatory;overscroll-behavior-x:contain;margin:0 -16px;scrollbar-width:none}
 .pager::-webkit-scrollbar{display:none}
-.panel{flex:0 0 100%;min-width:0;padding:16px 16px 200px;scroll-snap-align:start;scroll-snap-stop:always;scroll-margin-top:56px}
+.panel{position:relative;flex:0 0 100%;min-width:0;padding:16px 16px 200px;scroll-snap-align:start;scroll-snap-stop:always;scroll-margin-top:56px}
 .tasks{list-style:none;margin:24px 0 0;padding:0;border-top:1px solid var(--line)}
 .task{display:grid;grid-template-columns:44px 1fr 44px;gap:4px;align-items:start;padding:8px 0;
 border-bottom:1px solid var(--line)}
@@ -534,6 +562,16 @@ border:1px solid var(--line);box-shadow:var(--shadow)}
 .edit textarea{min-height:88px;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);font:inherit;font-size:16px;resize:vertical}
 .edit button{align-self:flex-start}
 .note a{color:var(--accent);overflow-wrap:anywhere}
+.head h2{max-width:calc(100% - 48px)}
+.new{position:static}
+.new>summary{position:absolute;top:10px;right:8px;font-size:24px;line-height:1}
+.new .menu{margin:12px 0 0}
+.new .add{display:flex;flex-direction:column;gap:8px}
+.new .areas{margin:0;flex-wrap:wrap}
+.new .primary{align-self:flex-start}
+.over{outline:2px solid var(--accent);outline-offset:-2px}
+.dragging{opacity:.4}
+.task[draggable=true]{cursor:grab}
 .empty{margin:48px 0;text-align:center;color:var(--muted)}
 .pages{display:flex;justify-content:space-between;align-items:center;margin-top:16px;color:var(--muted)}
 .pages a{min-height:44px;display:inline-flex;align-items:center;padding:0 12px;color:var(--text-2)}
@@ -616,6 +654,86 @@ background:var(--card);scroll-snap-align:none;scroll-margin-top:0}
 """.replace("\n", "")
 
 
+# -- script ------------------------------------------------------------------------------------------------------
+
+# The only script of the page, served as its own file. On wide screens (the board) a task can be dragged into another
+# list; the drop submits a copy of the row's own move form, so it is the same POST as the buttons of the "⋯" menu,
+# with the same checks. Rows are draggable only on wide screens (a long press on a phone must not lift a row) and
+# not while their menu is open (text fields in a draggable row cannot be clicked into in every browser). It also
+# puts the cursor into the title field when a "+" unfolds. It sets classes, never styles.
+SCRIPT = """(function () {
+  "use strict";
+  var wide = window.matchMedia("(min-width:900px)"), dragged = null;
+  function element(target) { return target && target.nodeType === 1 ? target : target && target.parentElement; }
+  function panelOf(target) { var e = element(target); return e ? e.closest("section.panel") : null; }
+  function arm() {
+    document.querySelectorAll("li.task:not(.leaving)").forEach(function (row) {
+      var menu = row.querySelector("details");
+      row.draggable = wide.matches && !(menu && menu.open);
+    });
+  }
+  function mark(panel) {
+    document.querySelectorAll("section.panel.over").forEach(function (p) {
+      if (p !== panel) { p.classList.remove("over"); }
+    });
+    if (panel) { panel.classList.add("over"); }
+  }
+  function target(event) {
+    var panel = panelOf(event.target);
+    return dragged && panel && panel !== panelOf(dragged) ? panel : null;
+  }
+  function hidden(form, name, value) {
+    var input = document.createElement("input");
+    input.type = "hidden"; input.name = name; input.value = value;
+    form.appendChild(input);
+  }
+  arm();
+  wide.addEventListener("change", arm);
+  document.addEventListener("toggle", function (event) {
+    var d = event.target;
+    if (d.matches && d.matches("details.new") && d.open) { d.querySelector("input[name=titel]").focus(); }
+    arm();
+  }, true);
+  document.addEventListener("dragstart", function (event) {
+    var e = element(event.target), row = e ? e.closest("li.task") : null;
+    if (!row || !row.draggable) { return; }
+    dragged = row;
+    row.classList.add("dragging");
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", "");
+  });
+  document.addEventListener("dragend", function () {
+    if (dragged) { dragged.classList.remove("dragging"); }
+    dragged = null;
+    mark(null);
+  });
+  document.addEventListener("dragover", function (event) {
+    var panel = target(event);
+    mark(panel);
+    if (panel) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }
+  });
+  document.addEventListener("drop", function (event) {
+    var panel = target(event), source = dragged && dragged.querySelector("form.row"), to, person, form;
+    if (!panel || !source) { return; }
+    event.preventDefault();
+    mark(null);
+    to = panel.id.slice(2);
+    if (to === "warten") {
+      person = window.prompt("Auf wen wartest du?");
+      if (!person || !person.trim()) { return; }
+    }
+    form = source.cloneNode(false);
+    source.querySelectorAll("input[type=hidden]").forEach(function (i) { form.appendChild(i.cloneNode(false)); });
+    hidden(form, "ziel", to);
+    if (person) { hidden(form, "person", person.trim()); }
+    form.hidden = true;
+    document.body.appendChild(form);
+    form.submit();
+  });
+}());
+"""
+
+
 # -- icons -------------------------------------------------------------------------------------------------------
 
 def _chunk(kind: bytes, data: bytes) -> bytes:
@@ -679,6 +797,8 @@ def route(rest: list[str]) -> Route | None:
         return Route("GET", "manifest", "manifest")
     if len(rest) == 1 and rest[0] in ICONS:
         return Route("GET", "icon", "icon", ICONS[rest[0]])
+    if rest == [SCRIPT_NAME]:
+        return Route("GET", "skript", "script")
     if rest == ["neu"]:
         return Route("POST", "neu", "add")
     if (len(rest) == 3 and rest[0] == "aufgabe" and rest[1].isascii() and rest[1].isdigit()
@@ -771,6 +891,9 @@ def make_handler(dashboard: Dashboard) -> type[BaseHTTPRequestHandler]:
         def _get(self, r: Route, query: str) -> None:
             if r.kind == "manifest":
                 self._send(200, dashboard.manifest(), "application/manifest+json; charset=utf-8")
+                return dashboard.log(r.page, 200)
+            if r.kind == "script":
+                self._send(200, SCRIPT.encode(), "text/javascript; charset=utf-8")
                 return dashboard.log(r.page, 200)
             if r.kind == "icon":
                 self._send(200, icon(r.arg), "image/png")

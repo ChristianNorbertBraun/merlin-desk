@@ -180,9 +180,13 @@ class DashboardTestCase(unittest.TestCase):
         return self.http("POST", action, urllib.parse.urlencode(fields).encode())
 
     def assertNoScript(self, text: str):
-        self.assertNotIn("<script", text.lower())
+        """No inline script and no event attribute; at most the one empty tag that loads the dashboard's own file."""
+        own = f'<script src="/{TOKEN}/desk.js" defer></script>'
+        self.assertLessEqual(text.count(own), 1)
+        self.assertNotIn("<script", text.replace(own, "").lower())
         for tag, attrs in Html(text).elements:
-            self.assertNotEqual(tag, "script")
+            if tag == "script":
+                self.assertEqual(attrs, [("src", f"/{TOKEN}/desk.js"), ("defer", None)])
             for name, _ in attrs:
                 self.assertFalse(name.lower().startswith("on"), f"<{tag} {name}=…>")
 
@@ -278,6 +282,7 @@ class AccessTests(DashboardTestCase):
     def test_headers_on_every_kind_of_response(self):
         responses = {
             "page": self.get(), "manifest": self.get("manifest.webmanifest"), "icon": self.get("icon-192.png"),
+            "script": self.get("desk.js"),
             "redirect": self.post("neu", {"titel": "x"}), "404": self.http("GET", "/"),
             "403": self.post("neu", {"titel": "y"}, Origin=None), "405": self.get("neu"),
             "400": self.http("GET", "/a b"),
@@ -286,8 +291,8 @@ class AccessTests(DashboardTestCase):
             with self.subTest(kind=kind):
                 self.assertEqual(r.headers["content-security-policy"], CSP)
                 self.assertEqual(r.headers["content-security-policy"],
-                                 "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; "
-                                 "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+                                 "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; "
+                                 "manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
                 self.assertEqual(r.headers["cache-control"], "no-store")
                 self.assertEqual(r.headers["x-content-type-options"], "nosniff")
                 self.assertEqual(r.headers["referrer-policy"], "same-origin")
@@ -406,6 +411,196 @@ class PageTests(DashboardTestCase):
         self.assertEqual(r.status, 503)
         self.assertIn("Der Speicher ist gerade belegt.", self.parse(r).text)
         self.assertNotIn("desk.db", r.body.decode())
+
+
+class ScriptTests(DashboardTestCase):
+    """The one script file (dragging a task into another list on wide screens) and the policy around it."""
+
+    def test_the_policy_allows_only_the_dashboards_own_script_file(self):
+        directives = dict(d.strip().split(" ", 1) for d in CSP.split(";"))
+        self.assertEqual(directives["script-src"], "'self'")
+        self.assertEqual(directives["default-src"], "'none'")
+        self.assertNotIn("unsafe-inline", directives["script-src"])
+        self.assertNotIn("unsafe-eval", CSP)
+        self.assertNotIn("connect-src", directives)  # the script submits forms; it never fetches
+
+    def test_every_page_loads_the_script_once_and_has_none_inline(self):
+        self.add("<script>alert(1)</script>", note="</script><script>alert(2)</script>")
+        for path in ("", "warten?bereich=privat"):
+            text = self.get(path).body.decode()
+            self.assertEqual(text.count("<script"), 1)
+            self.assertEqual(text.count(f'<script src="/{TOKEN}/desk.js" defer></script>'), 1)
+            self.assertNoScript(text)
+
+    def test_the_script_is_served_under_the_token_only(self):
+        r = self.get("desk.js")
+        self.assertEqual((r.status, r.headers["content-type"]), (200, "text/javascript; charset=utf-8"))
+        self.assertEqual(r.body.decode(), dashboard.SCRIPT)
+        self.assertEqual(r.headers["content-security-policy"], CSP)
+        self.assertBare(self.http("GET", "/desk.js"), 404)
+        self.assertBare(self.http("GET", "/" + "x" * len(TOKEN) + "/desk.js"), 404)
+        self.assertEqual(self.post("desk.js", {}).status, 405)
+        self.make(login=LOGIN)
+        self.assertBare(self.get("desk.js"), 403)
+        self.assertEqual(self.get("desk.js", **{"Tailscale-User-Login": LOGIN}).status, 200)
+        self.assertIn("dashboard page=skript status=200\n", self.log.getvalue())
+
+    def test_the_script_posts_the_rows_own_move_form_and_touches_nothing_else(self):
+        js = dashboard.SCRIPT
+        for needed in ('"(min-width:900px)"', 'querySelector("form.row")', '"ziel"', '"person"', "form.submit()",
+                       "window.prompt(", 'closest("section.panel")', "li.task:not(.leaving)"):
+            self.assertIn(needed, js)
+        for banned in ("fetch(", "XMLHttpRequest", "innerHTML", "eval(", ".style", "localStorage", "cookie",
+                       "http://", "https://", "console."):
+            self.assertNotIn(banned, js)
+        self.assertNotIn(TOKEN, js)
+        # What the script copies exists in every row of every list, with the move address and the way back.
+        self.add("Eins")
+        self.add("Zwei", list="naechste")
+        waiting = self.add("Drei", list="warten", person="Frau Kern")
+        self.store.done(self.add("Vier").id, source="cli")
+        p = self.page()
+        rows = p.find("li", "task")
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            form, = [f for f in p.forms if row in p.nodes[f["node"]]["parents"]
+                     and "row" in p.nodes[f["node"]]["class"] and "/liste" in f["action"]]
+            self.assertRegex(form["action"], rf"^/{TOKEN}/aufgabe/\d+/liste$")
+            self.assertEqual({"zurueck_liste", "zurueck_bereich", "zurueck_seite"}, set(form["fields"]))
+            self.assertNotIn("draggable", p.nodes[row]["attrs"])  # the script arms rows, and only on wide screens
+        # A drop on "Warten auf" sends what the script builds: the way back, the target and the person asked for.
+        r = self.post(f"aufgabe/{self.store.list('naechste').items[0].id}/liste",
+                      {"zurueck_liste": "naechste", "zurueck_bereich": "", "zurueck_seite": "1", "ziel": "warten",
+                       "person": "Herr Lang"})
+        self.assertTrue(r.headers["location"].endswith("#l-naechste"))
+        moved, = [t for t in self.store.list("warten").items if t.title == "Zwei"]
+        self.assertEqual(moved.waiting_for, "Herr Lang")
+        r = self.post(f"aufgabe/{waiting.id}/liste", {"zurueck_liste": "warten", "ziel": "erledigt"})
+        self.assertIn("Rückgängig", self.follow(r).text)
+        self.assertEqual(self.store.get(waiting.id).list, "erledigt")
+
+    def test_the_css_for_dragging(self):
+        rules = css_rules(self.get().body.decode())
+        self.assertIn("outline:2px solid var(--accent)", rules[".over"])
+        self.assertIn("opacity:.4", rules[".dragging"])
+        self.assertIn("cursor:grab", rules[".task[draggable=true]"])
+
+
+class NewInListTests(DashboardTestCase):
+    """The "+" at the top of a list: a form that adds a task straight into that list."""
+
+    def plus(self, p: Html, name: str) -> tuple[int, dict]:
+        panel = self.panel(p, name)
+        details, = p.find("details", "new", inside=panel)
+        form, = [f for f in p.forms if details in p.nodes[f["node"]]["parents"]]
+        return details, form
+
+    def test_every_open_list_has_a_plus_above_its_tasks_and_erledigt_has_none(self):
+        for name in ("eingang", "naechste", "irgendwann"):
+            self.add(f"Schon da {name}", list=name)
+        self.add("Wartet", list="warten", person="Frau Kern")
+        p = self.page("naechste?bereich=privat&seite=1")
+        labels = {"eingang": "Eingang", "naechste": "Nächste Schritte", "warten": "Warten auf",
+                  "irgendwann": "Irgendwann"}
+        for name, label in labels.items():
+            with self.subTest(liste=name):
+                panel = self.panel(p, name)
+                details, form = self.plus(p, name)
+                summary, = p.find("summary", inside=details)
+                self.assertEqual((p.nodes[summary]["text"], p.nodes[summary]["attrs"]["aria-label"]),
+                                 ("+", f"Neue Aufgabe in {label}"))
+                self.assertNotIn("open", p.nodes[details]["attrs"])
+                self.assertLess(p.find("header", "head", inside=panel)[0], details)
+                self.assertLess(details, p.find("ul", "tasks", inside=panel)[0])
+                self.assertEqual((form["action"], form["method"]), (f"/{TOKEN}/neu", "post"))
+                fields = dict(form["fields"])
+                self.assertEqual(fields.pop("person", None), "" if name == "warten" else None)
+                self.assertEqual(fields, {"zurueck_liste": name, "zurueck_bereich": "privat", "zurueck_seite": "1",
+                                          "liste": name, "titel": ""})
+                radios = [p.nodes[i]["attrs"]["value"] for i in p.find("input", inside=details)
+                          if p.nodes[i]["attrs"].get("type") == "radio"]
+                self.assertEqual(radios, ["auto", "privat", "beruflich"])
+                self.assertEqual([b["label"] for b in form["buttons"]], ["Anlegen"])
+        self.assertEqual(p.find("details", "new", inside=self.panel(p, "erledigt")), [])
+        self.assertEqual(len(p.find("details", "new")), 4)
+
+    def test_an_empty_list_still_has_its_plus(self):
+        p = self.page()
+        for name in ("eingang", "naechste", "warten", "irgendwann"):
+            self.plus(p, name)
+
+    def test_the_plus_adds_into_its_list_at_the_top_and_lands_on_its_panel(self):
+        self.add("Älter", list="naechste")
+        self.clock.t += timedelta(minutes=1)
+        p = self.page()
+        _, form = self.plus(p, "naechste")
+        r = self.post("neu", {**form["fields"], "titel": "Angebot schreiben", "bereich": "beruflich"})
+        self.assertRegex(r.headers["location"], rf"^/{TOKEN}/naechste\?hinweis=[^#]+#l-naechste$")
+        p = self.follow(r)
+        self.assertIn("Angelegt in Nächste Schritte: Angebot schreiben (beruflich, gesagt)", p.text)
+        task = self.store.list("naechste").items[0]
+        self.assertEqual((task.title, task.list, task.area, task.source),
+                         ("Angebot schreiben", "naechste", "beruflich", "dashboard"))
+        self.assertEqual(self.store.counts()["eingang"], 0)
+        first = p.find("li", "task", inside=self.panel(p, "naechste"))[0]
+        self.assertIn("fresh", p.nodes[first]["class"])
+        self.assertIn("Angebot schreiben", p.nodes[first]["text"])
+
+    def test_the_plus_of_waiting_asks_for_the_person(self):
+        p = self.page()
+        details, form = self.plus(p, "warten")
+        person, = [i for i in p.find("input", inside=details) if p.nodes[i]["attrs"].get("name") == "person"]
+        self.assertIn("required", p.nodes[person]["attrs"])
+        p = self.follow(self.post("neu", {**form["fields"], "titel": "Rückruf", "person": "Frau Kern"}))
+        task, = self.store.list("warten").items
+        self.assertEqual((task.title, task.waiting_for), ("Rückruf", "Frau Kern"))
+        self.assertIn("wartet auf Frau Kern seit heute", p.text)
+        p = self.follow(self.post("neu", {**form["fields"], "titel": "Ohne Namen", "person": " "}))
+        self.assertIn("Bei „Warten auf“ fehlt, auf wen gewartet wird.", p.text)
+        p = self.follow(self.post("neu", {"titel": "Ganz ohne", "liste": "warten"}))
+        self.assertIn("Bei „Warten auf“ fehlt, auf wen gewartet wird.", p.text)
+        self.assertEqual(self.store.counts()["warten"], 1)
+        # a person sent for another list is ignored, not an error
+        self.follow(self.post("neu", {"titel": "Mit Person", "liste": "irgendwann", "person": "Herr Lang"}))
+        self.assertIsNone(self.store.list("irgendwann").items[0].waiting_for)
+
+    def test_only_open_lists_take_new_tasks(self):
+        for liste in ("erledigt", "verworfen", "", "<script>", "papierkorb"):
+            with self.subTest(liste=liste):
+                p = self.follow(self.post("neu", {"titel": f"Nein {len(liste)}", "liste": liste}))
+                self.assertIn("Neue Aufgaben kommen nur in", p.text)
+                flash, = p.find("div", "flash")
+                self.assertIn("error", p.nodes[flash]["class"])
+        self.assertEqual(sum(self.store.counts(closed_days=30).values()), 0)
+        self.assertEqual(self.store.find("Nein"), [])
+
+    def test_a_duplicate_keeps_the_list_and_the_person_for_anyway(self):
+        self.add("Brille abholen")
+        r = self.post("neu", {"titel": "brille abholen!", "liste": "warten", "person": "Optiker",
+                              "bereich": "privat", "zurueck_liste": "warten"})
+        p = self.follow(r)
+        self.assertIn("schon da: #1 Brille abholen (Eingang)", p.text)
+        form, _ = p.form_with("Trotzdem anlegen")
+        self.assertEqual((form["fields"]["liste"], form["fields"]["person"], form["fields"]["trotzdem"],
+                          form["fields"]["zurueck_liste"]), ("warten", "Optiker", "1", "warten"))
+        self.assertEqual(self.store.counts()["warten"], 0)
+        r = self.submit(p, "Trotzdem anlegen")
+        self.assertTrue(r.headers["location"].endswith("#l-warten"))
+        task, = self.store.list("warten").items
+        self.assertEqual((task.title, task.waiting_for, task.area), ("brille abholen!", "Optiker", "privat"))
+        # without a person nothing is sent for it
+        p = self.follow(self.post("neu", {"titel": "Brille abholen", "liste": "naechste"}))
+        form, _ = p.form_with("Trotzdem anlegen")
+        self.assertEqual(form["fields"]["liste"], "naechste")
+        self.assertNotIn("person", form["fields"])
+
+    def test_the_plus_sits_in_the_corner_of_its_panel_with_a_full_tap_target(self):
+        rules = css_rules(self.get().body.decode())
+        self.assertIn("position:relative", rules[".panel"])
+        self.assertIn("position:static", rules[".new"])
+        self.assertIn("position:absolute", rules[".new>summary"])
+        self.assertIn("width:44px;height:44px", rules["summary"])
+        self.assertIn("max-width:calc(100% - 48px)", rules[".head h2"])  # the title never runs under the "+"
 
 
 class FormTests(DashboardTestCase):
@@ -706,8 +901,8 @@ class LayoutTests(DashboardTestCase):
         self.assertLess(p.find("nav", "pages")[0], dock)
         main = p.find("main")[0]
         self.assertNotIn(main, p.nodes[dock]["parents"])
-        add, = [f for f in p.forms if f["action"] == f"/{TOKEN}/neu"]
-        self.assertIn(dock, p.nodes[add["node"]]["parents"])
+        add, = [f for f in p.forms if f["action"] == f"/{TOKEN}/neu" and dock in p.nodes[f["node"]]["parents"]]
+        self.assertNotIn("liste", add["fields"])  # the capture bar goes to the Eingang
         title = [i for i in p.find("input", inside=dock) if p.nodes[i]["attrs"].get("name") == "titel"]
         self.assertEqual(p.nodes[title[0]]["attrs"]["placeholder"], "Neue Aufgabe")
         radios = [p.nodes[i]["parents"][-1] for i in p.find("input", inside=dock)
@@ -726,7 +921,7 @@ class LayoutTests(DashboardTestCase):
         self.assertIn(p.find("div", "dock")[0], p.nodes[flash]["parents"])
         undo, _ = p.form_with("Rückgängig")
         self.assertIn(flash, p.nodes[undo["node"]]["parents"])
-        add, = [f for f in p.forms if f["action"] == f"/{TOKEN}/neu"]
+        add, _ = p.form_with("Erfassen")
         self.assertLess(flash, add["node"])
         self.assertNotIn(flash, p.nodes[add["node"]]["parents"])
 
