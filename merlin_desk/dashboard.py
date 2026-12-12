@@ -34,6 +34,7 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, TextIO
 
+from . import accessmap
 from .config import normalise_origin
 from .store import AREA_REASON_NAMES, LIST_NAMES, STAMP, DuplicateError, Store, StoreError, Task
 
@@ -72,6 +73,23 @@ EMPTY = {"eingang": "Eingang ist leer", "naechste": "Keine nächsten Schritte", 
          "irgendwann": "Nichts für irgendwann", "erledigt": f"In den letzten {DONE_DAYS} Tagen nichts erledigt"}
 CLOSED_WORDS = {"erledigt": "erledigt", "verworfen": "verworfen"}
 NEW_LISTS = ("eingang", "naechste", "warten", "irgendwann")  # the lists with a "+" in their header
+
+# The settings page: what the access classes and the kinds of credentials are called, most serious class first.
+SETTINGS = "einstellungen"
+CLASS_NAMES = {"outward-write": "schreibt nach außen", "foreign-read": "liest Fremdtext",
+               "internal-write": "ändert intern", "own-read": "liest Eigenes"}
+CLASS_HELP = {"outward-write": "Andere können es sehen, oder es lässt sich nicht zurückholen.",
+              "foreign-read": "Liefert Text, den Fremde beeinflussen können.",
+              "internal-write": "Ändert etwas, das nur du siehst.",
+              "own-read": "Liefert nur, was du und deine Mitstreiter geschrieben haben."}
+KIND_NAMES = {"oauth": "OAuth-Anmeldung", "cookie": "Sitzungs-Cookies", "api-key": "API-Schlüssel",
+              "api-token": "API-Token", "bot-token": "Bot-Token", "bearer": "Zugangs-Token", "app-key": "App-Schlüssel",
+              "deploy-key": "Deploy-Schlüssel", "path-token": "Geheimer Pfad"}
+
+
+def _german_day(day: str) -> str:
+    """2026-12-14 -> 14.12.2026"""
+    return f"{day[8:10]}.{day[5:7]}.{day[0:4]}"
 
 
 def esc(value: object) -> str:
@@ -135,8 +153,11 @@ class Dashboard:
     """The pages, the forms and the notes. One instance serves every thread."""
 
     def __init__(self, store: Store, token: str, *, login: str | None = None, origin: str | None = None,
-                 clock: Callable[[], datetime], out: TextIO | None = None):
+                 clock: Callable[[], datetime], out: TextIO | None = None,
+                 access: Callable[[], list[accessmap.Service]] | None = None):
+        """`access` reads the access reports for the settings page (None: the page says it is not set up)."""
         self.store = store
+        self.access = access
         self.token = token
         self.login = login
         self.origin = origin
@@ -297,8 +318,11 @@ class Dashboard:
         body = ('<h1 class="sr">Merlins Schreibtisch</h1>' + self._tabs(counts, liste)
                 + '<div class="pager">' + "".join(panels) + "</div>")
         back = Back(liste, area, page)
+        # Not next to a note: the dock must not grow taller than the room the panels leave under the last task.
+        more = (f'<p class="more"><a href="{esc(self.url(SETTINGS))}">Einstellungen</a></p>'
+                if self.access is not None and note is None else "")
         dock = (f'<div class="dock"><div class="in">{self._note(note, back) if note else ""}'
-                f"{self._add_form(Back('eingang', area, 1))}</div></div>")
+                f"{self._add_form(Back('eingang', area, 1))}{more}</div></div>")
         return self._document(LIST_NAMES[liste], body, dock)
 
     def _panel(self, back: Back, tasks, counts: dict[str, int], note: Note | None) -> str:
@@ -331,6 +355,70 @@ class Dashboard:
                 links.append(f'<a href="{esc(self.page_url(back, page=page + 1))}">Weiter</a>')
             body += '<nav class="pages">' + "".join(links) + "</nav>"
         return f'<section class="panel" id="l-{name}" aria-labelledby="t-{name}">{head}{body}</section>'
+
+    # -- the settings page: who may do what -------------------------------------------------------------------
+
+    def render_settings(self) -> bytes:
+        """The access reports of the owner's services: per chat client the tools it may use, per service the
+        credentials it holds. A view only: rights are changed in the services' config files."""
+        head = (f'<p class="back"><a href="{esc(self.url())}">Zurück zum Schreibtisch</a></p>'
+                "<h1>Einstellungen</h1>")
+        if self.access is None:
+            body = ('<p class="hint">Die Zugriffskarte ist nicht eingerichtet. Sie braucht den Abschnitt [access] in '
+                    "config.toml.</p>")
+            return self._document("Einstellungen", f'<div class="set">{head}{body}</div>')
+        services = self.access()
+        legend = "".join(f'<li><span class="k k-{esc(c)}">{esc(CLASS_NAMES[c])}</span> {esc(CLASS_HELP[c])}</li>'
+                         for c in CLASS_NAMES)
+        clients: dict[str, list[tuple[accessmap.Service, accessmap.Client]]] = {}
+        for service in services:
+            for client in service.clients:
+                clients.setdefault(client.name, []).append((service, client))
+        who = "".join(f'<section class="who"><h3>{esc(name)}</h3>'
+                      + "".join(self._client_at(s, c) for s, c in entries) + "</section>"
+                      for name, entries in sorted(clients.items()))
+        if not who:
+            who = '<p class="hint">Noch kein Bericht zeigt einen Client.</p>'
+        body = (f'{head}<h2>Wer darf was</h2><ul class="legend">{legend}</ul>{who}'
+                "<h2>Zugänge</h2>" + "".join(self._service(s) for s in services)
+                + '<p class="hint">Nur Ansicht. Rechte ändert man in der Konfiguration des jeweiligen Dienstes; '
+                "der Bericht entsteht bei dessen Start.</p>")
+        return self._document("Einstellungen", f'<div class="set">{body}</div>')
+
+    @staticmethod
+    def _client_at(service: accessmap.Service, client: accessmap.Client) -> str:
+        """One client's tools at one service, folded; the most serious class first."""
+        order = list(CLASS_NAMES)
+        tools = sorted(client.tools, key=lambda tool: order.index(tool.cls))
+        outward = sum(1 for tool in tools if tool.cls == "outward-write")
+        count = f"{len(tools)} Tool{'' if len(tools) == 1 else 's'}"
+        if outward:
+            count += f", {outward} nach außen"
+        rows = "".join(f'<li><code>{esc(tool.name)}</code> <span class="k k-{esc(tool.cls)}">'
+                       f"{esc(CLASS_NAMES[tool.cls])}</span></li>" for tool in tools)
+        facts = [f"{key}: {value}" for key, value in client.extra]
+        if client.token_changed:
+            facts.append(f"Token geändert am {_german_day(client.token_changed)}")
+        hint = f'<p class="hint">{esc(" · ".join(facts))}</p>' if facts else ""
+        return (f"<details><summary><b>{esc(service.name)}</b> <span>{esc(count)}</span></summary>"
+                f'<ul class="tools">{rows}</ul>{hint}</details>')
+
+    @staticmethod
+    def _service(service: accessmap.Service) -> str:
+        if service.problem is not None:
+            return (f'<section class="svc"><h3>{esc(service.name)}</h3>'
+                    f'<p class="flash error">{esc(service.problem)}</p></section>')
+        stand = f"Version {service.version} · Stand {_german_day(service.written[:10])}, {service.written[11:16]} UTC"
+        rows = []
+        for c in service.credentials:
+            state = "fehlt"
+            if c.present:
+                state = f"vorhanden, geändert am {_german_day(c.changed)}" if c.changed else "vorhanden"
+            scopes = f' <span class="hint">{esc(", ".join(c.scopes))}</span>' if c.scopes else ""
+            rows.append(f'<li{"" if c.present else " class=missing"}><b>{esc(c.name)}</b> '
+                        f"<span>{esc(KIND_NAMES.get(c.kind, c.kind))} · {esc(state)}</span>{scopes}</li>")
+        creds = f'<ul class="creds">{"".join(rows)}</ul>' if rows else '<p class="hint">Hält keine Zugänge.</p>'
+        return (f'<section class="svc"><h3>{esc(service.name)} <span>{esc(stand)}</span></h3>{creds}</section>')
 
     def error_page(self, message: str) -> bytes:
         body = (f'<p class="flash error">{esc(message)}</p>'
@@ -549,6 +637,35 @@ summary{list-style:none;width:44px;height:44px;display:grid;place-items:center;c
 border-radius:10px}
 summary::-webkit-details-marker{display:none}
 details[open] summary{margin-left:auto;background:var(--accent-soft);color:var(--text)}
+.more{margin-top:8px;text-align:center;font-size:13px;line-height:20px}
+.more a{color:var(--muted)}
+.set{max-width:40rem;margin:0 auto;padding-bottom:48px}
+.set h1{margin:8px 0 0;font-size:28px;line-height:32px;font-weight:500}
+.set h2{margin:32px 0 8px;font-size:20px;line-height:28px;white-space:normal}
+.set h3{margin:20px 0 8px;font-size:16px;line-height:24px;font-weight:500}
+.set b{font-weight:500}
+.set h3 span{font-weight:400;font-size:13px;color:var(--muted);margin-left:8px}
+.set .back a,.set .hint{color:var(--text-2);font-size:13px;line-height:20px}
+.set .hint{margin-top:8px}
+.set ul{list-style:none;margin:0;padding:0}
+.set details{background:var(--card);border:1px solid var(--line);border-radius:12px;margin-top:8px;padding:0 12px}
+.set summary{width:auto;height:auto;min-height:44px;display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0;border-radius:0;background:none;color:var(--text)}
+.set summary span{color:var(--muted);font-size:13px}
+.set details[open]{padding-bottom:12px}
+.set details[open] summary{margin-left:0;background:none}
+.tools li,.creds li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 12px;
+padding:8px 0;border-top:1px solid var(--line);font-size:14px;line-height:20px}
+.tools code{font:13px/20px ui-monospace,Menlo,monospace;overflow-wrap:anywhere;min-width:0}
+.set .creds{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:0 12px}
+.creds li:first-child{border-top:0}
+.creds li span{color:var(--text-2)}
+.creds li .hint{flex-basis:100%;margin-top:0}
+.creds li.missing b{color:var(--neg)}
+.legend li{font-size:13px;line-height:20px;color:var(--text-2);margin-top:4px}
+.k{display:inline-block;padding:0 8px;border-radius:8px;font-size:12px;line-height:20px;white-space:nowrap;
+background:var(--accent-soft);color:var(--text-2)}
+.k-outward-write{background:none;border:1px solid var(--neg);color:var(--neg)}
+.k-foreign-read{background:none;border:1px solid var(--text-2)}
 .menu{margin:4px 0 8px;padding:12px;border-radius:12px;background:var(--card);
 border:1px solid var(--line);box-shadow:var(--shadow)}
 .menu p{font-size:12px;line-height:16px;color:var(--muted);margin:0 0 8px}
@@ -803,6 +920,8 @@ def route(rest: list[str]) -> Route | None:
         return Route("GET", "icon", "icon", ICONS[rest[0]])
     if rest == [SCRIPT_NAME]:
         return Route("GET", "skript", "script")
+    if rest == [SETTINGS]:
+        return Route("GET", SETTINGS, "settings")
     if rest == ["neu"]:
         return Route("POST", "neu", "add")
     if (len(rest) == 3 and rest[0] == "aufgabe" and rest[1].isascii() and rest[1].isdigit()
@@ -901,6 +1020,9 @@ def make_handler(dashboard: Dashboard) -> type[BaseHTTPRequestHandler]:
                 return dashboard.log(r.page, 200)
             if r.kind == "icon":
                 self._send(200, icon(r.arg), "image/png")
+                return dashboard.log(r.page, 200)
+            if r.kind == "settings":
+                self._send(200, dashboard.render_settings(), HTML_TYPE)
                 return dashboard.log(r.page, 200)
             q = _fields(query)
             area = q.get("bereich") or None

@@ -2,6 +2,7 @@
 import contextlib
 import errno
 import io
+import json
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from merlin_desk import __main__ as cli, bridge, dashboard
+from merlin_desk import accessmap
 from merlin_desk.config import AreaConfig
 from merlin_desk.store import Store
 
@@ -191,6 +193,24 @@ class ServeTests(unittest.TestCase):
         self.assertNotIn(token, out + err)
         code, _, _, _, desk = self.serve()
         self.assertEqual(desk.call_args.args[0].token, token)  # the same token on the next start
+
+    def test_serve_writes_the_access_report_and_hands_the_reader_to_the_dashboard(self):
+        out_dir = Path(self.home) / "reports"
+        out_dir.mkdir()
+        (self.conf / "config.toml").write_text(f'[access]\ndir = "{out_dir}"\nservices = {{ merlin-desk = "nobody-here" }}\n')
+        code, out, err, mcp, desk = self.serve()
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads((out_dir / "merlin-desk.json").read_text())
+        self.assertEqual((report["service"], [c["name"] for c in report["clients"]]), ("merlin-desk", ["merlin"]))
+        services = desk.call_args.args[0].access()
+        self.assertEqual([(s.name, s.problem) for s in services], [("merlin-desk", accessmap.UNKNOWN_USER)])
+
+    def test_a_broken_access_section_does_not_stop_the_tasks(self):
+        (self.conf / "config.toml").write_text('[access]\ndir = "relative"\n')
+        code, out, err, mcp, desk = self.serve()
+        self.assertEqual((code, err), (0, "access off: [access] dir must be an absolute path\n"))
+        self.assertIsNone(desk.call_args.args[0].access)
+        mcp.return_value.serve_forever.assert_called_once_with()
 
     def test_a_busy_dashboard_port(self):
         code, out, err, mcp, desk = self.serve(OSError(errno.EADDRINUSE, "in use"))

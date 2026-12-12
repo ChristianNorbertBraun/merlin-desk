@@ -174,6 +174,25 @@ def short(t: Task) -> str:
 
 # -- the bridge --------------------------------------------------------------------------------------------------
 
+# The group and the access class of every tool (see access.py). A new tool needs an entry; a test compares the names.
+ACCESS = {
+    "aufgaben_liste": ("aufgaben", "own-read"),
+    "aufgaben_finden": ("aufgaben", "own-read"),
+    "aufgaben_anlegen": ("aufgaben", "internal-write"),
+    "aufgabe_verschieben": ("aufgaben", "internal-write"),
+    "aufgabe_aendern": ("aufgaben", "internal-write"),
+    "termine": ("termine", "foreign-read"),            # invitations come from outside (screened, see calendar.py)
+    "termin_anlegen": ("termine", "internal-write"),   # only in Merlin's own calendars, never with guests
+    "termin_absagen": ("termine", "internal-write"),
+    "termin_bereich": ("termine", "internal-write"),
+    "bereich_regeln": ("bereiche", "own-read"),
+    "bereich_regel_anlegen": ("bereiche", "internal-write"),
+    "bereich_regel_entfernen": ("bereiche", "internal-write"),
+    "desk_update_check": ("desk", "own-read"),
+    "desk_update_apply": ("desk", "internal-write"),
+}
+
+
 class Bridge:
     """JSON-RPC and the tools. Holds no state per request; one instance serves every thread."""
 
@@ -291,6 +310,10 @@ class Bridge:
         raise RpcError(-32601, "Unbekannte Methode.")
 
     # -- the tools ---------------------------------------------------------------------------------------------
+
+    def access(self, client: str) -> list[dict]:
+        """For the access report: every tool with its group and access class. Every client may use every tool."""
+        return [{"name": name, "group": ACCESS[name][0], "class": ACCESS[name][1]} for name in self.tools]
 
     def _tools(self) -> dict[str, dict]:
         areas = list(self.store.areas.names)

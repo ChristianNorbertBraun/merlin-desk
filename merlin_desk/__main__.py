@@ -5,6 +5,7 @@
   python3 -m merlin_desk serve                     the MCP endpoint for the chat agent (127.0.0.1, [server] port)
                                                    with the digests (GET /digest/morning|evening|weekly|markdown)
                                                    and the dashboard for the owner (127.0.0.1, [dashboard] port)
+  python3 -m merlin_desk access                    print the access report: which client may use which tool
   python3 -m merlin_desk config-check              can this code read the installed config?
   python3 -m merlin_desk version
 
@@ -30,7 +31,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import bridge, config, dashboard, google, updater
+from . import access, accessmap, bridge, config, dashboard, google, updater
 from .calendar import Calendar
 from .store import LIST_NAMES, OPEN_LISTS, LISTS, DuplicateError, Event, Store, StoreError, Task
 from .version import __version__
@@ -61,6 +62,34 @@ def cmd_config_check(_: argparse.Namespace) -> int:
         print("weather off (no [weather])")
     else:
         print(f"weather for {weather.place}")  # the coordinates stay in the config
+    shown = config.load_access(paths.config)
+    if shown is not None:  # the directory stays in the config
+        print(f"access report on, settings page shows: {', '.join(name for name, _ in shown.services) or 'nothing'}")
+    return 0
+
+
+def access_report(paths: config.Paths, mcp: bridge.Bridge) -> dict:
+    return access.report(config.NAME, __version__, mcp, paths.token_files(), access.credentials(paths), now())
+
+
+def publish_access(paths: config.Paths, mcp: bridge.Bridge, cfg: config.AccessConfig | None) -> None:
+    """Write the access report when [access] asks for it. A failure is said, it never stops the service."""
+    if cfg is None:
+        return
+    try:
+        access.write(access_report(paths, mcp), cfg.dir, cfg.name)
+    except Exception as e:  # whatever goes wrong here, the tasks and the dashboard must still start
+        print(f"access report not written: {type(e).__name__}", file=sys.stderr)
+
+
+def cmd_access(_: argparse.Namespace) -> int:
+    import json
+
+    paths = config.Paths.default()
+    with open_store() as store:
+        mcp = bridge.Bridge(store, paths.tokens(required=False), None, paths.state,
+                            clock=lambda: datetime.now().astimezone())
+        print(json.dumps(access_report(paths, mcp), ensure_ascii=False, indent=1, sort_keys=True))
     return 0
 
 
@@ -144,6 +173,11 @@ def cmd_serve(_: argparse.Namespace) -> int:
     desk = config.load_dashboard(paths.config, server)
     update = config.load_update(paths.config)
     desk_token = paths.dashboard_token()
+    try:
+        shown = config.load_access(paths.config)
+    except config.ConfigError as e:  # the tasks must not stop over the settings page; config-check names the error
+        print(f"access off: {e}", file=sys.stderr)
+        shown = None
     weather = make_weather(paths)
     with open_store() as store:
         try:
@@ -159,14 +193,16 @@ def cmd_serve(_: argparse.Namespace) -> int:
             print(f"cannot listen on {bridge.ADDRESS}:{server.port}: {type(e).__name__}", file=sys.stderr)
             return 1
         try:
+            reports = (lambda: accessmap.load(shown.dir, shown.services)) if shown else None
             deskd = dashboard.listen(dashboard.Dashboard(store, desk_token, login=desk.login, origin=desk.origin,
-                                                         clock=now), desk.port)
+                                                         clock=now, access=reports), desk.port)
         except OSError as e:
             httpd.server_close()
             print(f"config error: [dashboard] port {desk.port} cannot be used on {dashboard.ADDRESS} "
                   f"({type(e).__name__}, is it busy?)", file=sys.stderr)
             return 1
         updater.mark_running(paths.state)
+        publish_access(paths, mcp, shown)
         print(f"merlin-desk {__version__} listening on {bridge.ADDRESS}:{server.port} "
               f"(clients: {', '.join(tokens)}), dashboard on {dashboard.ADDRESS}:{desk.port}", flush=True)
         desk_thread = threading.Thread(target=deskd.serve_forever, name="dashboard", daemon=True)
@@ -360,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="merlin_desk", description="The desk of a personal-assistant chat agent.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("config-check").set_defaults(fn=cmd_config_check)
+    sub.add_parser("access").set_defaults(fn=cmd_access)
     sub.add_parser("serve").set_defaults(fn=cmd_serve)
     gl = sub.add_parser("google-login", help="einmal bei Google anmelden (Kalender)")
     gl.add_argument("--client", help="die heruntergeladene OAuth-Client-Datei (Desktop-App), wird übernommen")

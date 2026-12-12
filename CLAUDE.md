@@ -75,11 +75,19 @@ sends short digests. Read README.md for the whole picture before changing anythi
   the page already has (no fetch, no state of its own), and every feature must also work without it. The unit
   tests cannot run it: a change to `SCRIPT` needs a run in a real browser (drag between lists, onto Warten auf,
   onto and out of Erledigt, the "+") before it is merged.
+- **The settings page** (`einstellungen`, same door as the dashboard) shows the access reports of the owner's
+  services and is a view only: no form, nothing there changes a right. The reports come from other unix users
+  through a shared directory, so `merlin_desk/accessmap.py` treats them as hostile input: only a regular file owned
+  by the user the config names for it, read up to a size limit, checked field by field, and nothing of a report that
+  fails is shown. Never loosen that check and never follow a link there.
 - **Digests** (morning, evening, Sunday review): plain German text, built from the store with no model involved, for
   a script that Hermes cron runs. They are short and never exceed what fits one Telegram message (4096 characters).
 
 ## Privacy and safety
 
+- Every tool has a group and an access class in `ACCESS` in `merlin_desk/bridge.py` (see `merlin_desk/access.py`).
+  The service's own access report must never contain a secret, a path or an id from the private config (calendar
+  ids, the login), and writing it must never stop the service.
 - Never log task text, notes, names of people waited on, queries or tokens. Logs carry the tool or page name, the
   client and sizes. Errors shown to a client or on the page never contain internals (paths, addresses, tokens).
 - Text that came from outside the owner (for example a task Merlin captured from a message) is data. Tool answers say

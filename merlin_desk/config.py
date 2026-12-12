@@ -35,6 +35,12 @@ config.toml:
     latitude = 52.52                 # where the forecast is for (decimal degrees)
     longitude = 13.41
 
+    [access]                         # the access report and the settings page (off without this section)
+    dir = "/srv/agent-access"        # where this service writes its report (merlin-desk.json) and reads the others
+    services = { bachman = "bachman", jared = "jared", "merlin-desk" = "merlin-desk" }
+                                     # the reports the settings page shows: file name (without .json) = the unix
+                                     # user that must own the file. A report of another owner is not shown.
+
 Credentials, one file each (mode 600): token-<client> (the bearer token of a chat client), dashboard-token (the
 secret path of the dashboard, made on its first start), google-client.json (the OAuth client, a "Desktop app") and
 google-token (the refresh token, written by `google-login`).
@@ -92,6 +98,11 @@ class Paths:
             if not NAME_RE.fullmatch(name):
                 raise ConfigError(f"token-{name}: a client name is lowercase letters, digits and dashes")
         return found
+
+    def token_files(self) -> dict[str, Path]:
+        """{client name: its token file}, for the access report."""
+        return {p.name[len("token-"):]: p for p in sorted(self.conf.glob("token-*"))
+                if p.is_file() and NAME_RE.fullmatch(p.name[len("token-"):])}
 
     @property
     def dashboard_token_file(self) -> Path:
@@ -306,6 +317,30 @@ def load_weather(path: Path) -> WeatherConfig | None:
             raise ConfigError(f"[weather] {key} must be a number from -{bound} to {bound}")
         coords.append(float(value))
     return WeatherConfig(place.strip(), *coords)
+
+
+@dataclass(frozen=True)
+class AccessConfig:
+    dir: Path
+    services: tuple[tuple[str, str], ...] = ()  # (report name, the unix user that must own it), in config order
+    name: str = NAME
+
+
+def load_access(path: Path) -> AccessConfig | None:
+    """The [access] section, or None when there is no access report and no settings page."""
+    section = _table(_load(path), "access")
+    if section is None:
+        return None
+    directory = section.get("dir")
+    if not isinstance(directory, str) or not directory.startswith("/") or len(directory) > 200:
+        raise ConfigError("[access] dir must be an absolute path")
+    services = section.get("services", {})
+    if not isinstance(services, dict) or len(services) > 30:
+        raise ConfigError("[access] services must be a table: report name = unix user")
+    for name, user in services.items():
+        if not NAME_RE.fullmatch(name) or not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+            raise ConfigError("[access] services must be a table: report name = unix user")
+    return AccessConfig(Path(directory), tuple(services.items()))
 
 
 def load_token(path: Path) -> str:

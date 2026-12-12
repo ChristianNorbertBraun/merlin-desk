@@ -20,3 +20,8 @@ publisher = "your-github-login"      # only releases published by this login are
 # place = "Berlin"                   # the name the digest shows
 # latitude = 52.52                   # where the forecast is for, in decimal degrees
 # longitude = 13.41
+
+# [access]                           # the access report and the page "Einstellungen" of the dashboard
+# dir = "/srv/agent-access"          # this service writes merlin-desk.json here and reads the other reports
+# services = { bachman = "bachman", jared = "jared", "merlin-desk" = "merlin-desk" }
+#                                    # report name (file without .json) = the unix user that must own the file
