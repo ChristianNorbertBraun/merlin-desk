@@ -447,7 +447,7 @@ class ScriptTests(DashboardTestCase):
 
     def test_the_script_posts_the_rows_own_move_form_and_touches_nothing_else(self):
         js = dashboard.SCRIPT
-        for needed in ('"(min-width:900px)"', 'querySelector("form.row")', '"ziel"', '"person"', "form.submit()",
+        for needed in ('"(min-width:900px) and (pointer:fine)"', 'e.closest("a")', "window.setTimeout(", 'querySelector("form.row")', '"ziel"', '"person"', "form.submit()",
                        "window.prompt(", 'closest("section.panel")', "li.task:not(.leaving)"):
             self.assertIn(needed, js)
         for banned in ("fetch(", "XMLHttpRequest", "innerHTML", "eval(", ".style", "localStorage", "cookie",
@@ -484,6 +484,11 @@ class ScriptTests(DashboardTestCase):
         self.assertIn("outline:2px solid var(--accent)", rules[".over"])
         self.assertIn("opacity:.4", rules[".dragging"])
         self.assertIn("cursor:grab", rules[".task[draggable=true]"])
+        # every column of the board is as tall as the tallest, so a short or empty list is a full drop target
+        style = re.search(r"<style>(.*)</style>", self.get().body.decode(), re.S).group(1)
+        board = re.search(r"@media \(min-width:900px\)\{(.*?\})\}", style, re.S).group(1)
+        self.assertIn("align-items:stretch", board)
+        self.assertNotIn("align-items:flex-start", board)
 
 
 class NewInListTests(DashboardTestCase):

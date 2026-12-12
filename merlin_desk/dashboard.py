@@ -639,7 +639,7 @@ main{timeline-scope:--pager}
 @media (min-width:900px){
 main{max-width:none;padding:24px 24px 0}
 .lists{display:none}
-.pager{scroll-snap-type:none;gap:16px;margin:0;min-height:0;padding-bottom:160px;align-items:flex-start;scrollbar-width:thin}
+.pager{scroll-snap-type:none;gap:16px;margin:0;min-height:0;padding-bottom:160px;align-items:stretch;scrollbar-width:thin}
 .pager::-webkit-scrollbar{display:block;height:8px}
 .panel{flex:1 0 260px;max-width:360px;padding:16px;border:1px solid var(--line);border-radius:14px;
 background:var(--card);scroll-snap-align:none;scroll-margin-top:0}
@@ -658,12 +658,13 @@ background:var(--card);scroll-snap-align:none;scroll-margin-top:0}
 
 # The only script of the page, served as its own file. On wide screens (the board) a task can be dragged into another
 # list; the drop submits a copy of the row's own move form, so it is the same POST as the buttons of the "⋯" menu,
-# with the same checks. Rows are draggable only on wide screens (a long press on a phone must not lift a row) and
-# not while their menu is open (text fields in a draggable row cannot be clicked into in every browser). It also
-# puts the cursor into the title field when a "+" unfolds. It sets classes, never styles.
+# with the same checks. Rows are draggable only on wide screens with a mouse (a long press on a phone must not lift
+# a row, also not in landscape) and not while their menu is open (text fields in a draggable row cannot be clicked into in every browser). It also
+# puts the cursor into the title field when a "+" unfolds. It sets classes, never styles. The columns of the board
+# are all as tall as the tallest (`align-items:stretch`), so a short or empty list is still a full drop target.
 SCRIPT = """(function () {
   "use strict";
-  var wide = window.matchMedia("(min-width:900px)"), dragged = null;
+  var wide = window.matchMedia("(min-width:900px) and (pointer:fine)"), dragged = null;
   function element(target) { return target && target.nodeType === 1 ? target : target && target.parentElement; }
   function panelOf(target) { var e = element(target); return e ? e.closest("section.panel") : null; }
   function arm() {
@@ -688,7 +689,7 @@ SCRIPT = """(function () {
     form.appendChild(input);
   }
   arm();
-  wide.addEventListener("change", arm);
+  if (wide.addEventListener) { wide.addEventListener("change", arm); }
   document.addEventListener("toggle", function (event) {
     var d = event.target;
     if (d.matches && d.matches("details.new") && d.open) { d.querySelector("input[name=titel]").focus(); }
@@ -696,7 +697,7 @@ SCRIPT = """(function () {
   }, true);
   document.addEventListener("dragstart", function (event) {
     var e = element(event.target), row = e ? e.closest("li.task") : null;
-    if (!row || !row.draggable) { return; }
+    if (!row || !row.draggable || e.closest("a")) { return; }  // a link in a description drags as a link
     dragged = row;
     row.classList.add("dragging");
     event.dataTransfer.effectAllowed = "move";
@@ -713,22 +714,25 @@ SCRIPT = """(function () {
     if (panel) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }
   });
   document.addEventListener("drop", function (event) {
-    var panel = target(event), source = dragged && dragged.querySelector("form.row"), to, person, form;
+    var panel = target(event), source = dragged && dragged.querySelector("form.row"), to;
     if (!panel || !source) { return; }
     event.preventDefault();
     mark(null);
     to = panel.id.slice(2);
-    if (to === "warten") {
-      person = window.prompt("Auf wen wartest du?");
-      if (!person || !person.trim()) { return; }
-    }
-    form = source.cloneNode(false);
-    source.querySelectorAll("input[type=hidden]").forEach(function (i) { form.appendChild(i.cloneNode(false)); });
-    hidden(form, "ziel", to);
-    if (person) { hidden(form, "person", person.trim()); }
-    form.hidden = true;
-    document.body.appendChild(form);
-    form.submit();
+    window.setTimeout(function () {  // after the drag has ended: a dialog inside it leaves some browsers stuck
+      var person, form;
+      if (to === "warten") {
+        person = window.prompt("Auf wen wartest du?");
+        if (!person || !person.trim()) { return; }
+      }
+      form = source.cloneNode(false);
+      source.querySelectorAll("input[type=hidden]").forEach(function (i) { form.appendChild(i.cloneNode(false)); });
+      hidden(form, "ziel", to);
+      if (person) { hidden(form, "person", person.trim()); }
+      form.hidden = true;
+      document.body.appendChild(form);
+      form.submit();
+    }, 0);
   });
 }());
 """

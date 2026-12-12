@@ -72,7 +72,9 @@ sends short digests. Read README.md for the whole picture before changing anythi
   iPhone home screen. The only script is the dashboard's own file `desk.js` (`SCRIPT` in `dashboard.py`: dragging a
   task into another list on wide screens), allowed by `script-src 'self'`. Never inline script, event attributes or
   `unsafe-inline` for scripts: task text must never be able to run. The script only enhances: it submits the forms
-  the page already has (no fetch, no state of its own), and every feature must also work without it.
+  the page already has (no fetch, no state of its own), and every feature must also work without it. The unit
+  tests cannot run it: a change to `SCRIPT` needs a run in a real browser (drag between lists, onto Warten auf,
+  onto and out of Erledigt, the "+") before it is merged.
 - **Digests** (morning, evening, Sunday review): plain German text, built from the store with no model involved, for
   a script that Hermes cron runs. They are short and never exceed what fits one Telegram message (4096 characters).
 
