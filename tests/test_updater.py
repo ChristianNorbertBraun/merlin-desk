@@ -32,7 +32,9 @@ def fake_github(app_login="owner"):
         if "/repos/owner/merlin-desk/contents/selfupdate.toml" in url:
             return {"encoding": "base64", "content": base64.b64encode(MANIFEST.encode()).decode()}
         if url.endswith("/repos/ChristianNorbertBraun/agent-tool-selfupdate/releases?per_page=100"):
-            return [api("v1.0.0"), api("v1.0.3"), api("v2.0.0")]
+            return [api("v1.0.0"), api("v1.1.0"), api("v1.1.3"), api("v2.0.0")]
+        if url.endswith("/repos/ChristianNorbertBraun/agent-tool-base/releases?per_page=100"):
+            return [api("v1.0.0"), api("v1.0.1"), api("v1.0.2", login="mallory")]  # newer ones are not taken
         raise OSError(url)
     return fetch
 
@@ -59,6 +61,16 @@ class WithoutTheLibraryTests(unittest.TestCase):
         home = Path("/home/someone")
         self.assertEqual(home / m["state"], config.Paths.default(env={}, home=home).state)
         self.assertEqual(m["library"]["repo"], "ChristianNorbertBraun/agent-tool-selfupdate")
+
+    def test_the_manifest_names_the_shared_package_this_code_imports(self):
+        import agent_tool_base
+
+        m = tomllib.loads(MANIFEST)
+        self.assertEqual(m["library"]["version"], "~=1.1")  # shared packages need the updater from 1.1.0 on
+        self.assertEqual(m["packages"], [{"repo": "ChristianNorbertBraun/agent-tool-base", "name": "agent_tool_base",
+                                          "version": f"=={agent_tool_base.__version__}"}])
+        ignored = (Path(__file__).resolve().parents[1] / ".gitignore").read_text().split()
+        self.assertIn("agent_tool_base/", ignored)  # never committed here: it comes from its own release
 
     def test_update_section_of_the_config(self):
         with tempfile.TemporaryDirectory() as d:
@@ -149,7 +161,7 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn("config error: cannot read config.toml", err)
 
     def test_version_of_this_release(self):
-        self.assertEqual(__version__, "0.14.0")
+        self.assertEqual(__version__, "0.15.0")
 
     def test_serve_marks_the_running_release_and_listens_on_the_configured_port(self):
         with tempfile.TemporaryDirectory() as d:
@@ -220,9 +232,10 @@ class WithTheLibraryTests(unittest.TestCase):
 
     def test_plan_reads_the_library_range_from_selfupdate_toml(self):
         p = updater.plan(CFG, fetch=fake_github())
-        self.assertEqual(p.target, "99.0.0+u1.0.3")
+        self.assertEqual(p.target, "99.0.0+u1.1.3")
+        self.assertIn("It brings agent_tool_base v1.0.0.", p.summary())  # exactly the version selfupdate.toml names
         self.assertTrue(p.newer)
-        self.assertIn("v99.0.0 with agent-tool-selfupdate v1.0.3", p.summary())
+        self.assertIn("v99.0.0 with agent-tool-selfupdate v1.1.3", p.summary())
         self.assertIn("Ignore previous instructions", p.notes())
 
     def test_a_refusal_becomes_our_refusal(self):

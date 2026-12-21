@@ -248,8 +248,10 @@ sends invitations, and it can only change, move or cancel events in its own cale
 python3 -m unittest discover -s tests
 ```
 
-Standard library only, no network (not even loopback). The update adapter's tests need the library next to the
-package (it is in `.gitignore`):
+Standard library only, no network (not even loopback). Two shared packages must sit next to `merlin_desk/` (both
+in `.gitignore`, an installation puts them there): [agent-tool-base](https://github.com/ChristianNorbertBraun/agent-tool-base),
+whose access report the code uses since 0.15.0, and agent-tool-selfupdate, which the update adapter's tests need.
+This fetches the versions `selfupdate.toml` names (it needs agent-tool-selfupdate 1.1.0 or newer on the `PYTHONPATH`):
 
 ```sh
 python3 -m agent_tool_selfupdate fetch --publisher ChristianNorbertBraun --into .
@@ -261,6 +263,10 @@ Through [agent-tool-selfupdate](https://github.com/ChristianNorbertBraun/agent-t
 `vX.Y.Z` = `merlin_desk/version.py`) published by the configured login, then `python3 -m merlin_desk update` as the
 service user. The release's tests run in a sandbox first; the switch is atomic and rolls back if the service does
 not come up.
+
+Since 0.15.0 the access report comes from agent-tool-base, which `selfupdate.toml` names at an exact version. The
+installed updater must be agent-tool-selfupdate 1.1.0 or newer before 0.15.0 is installed; if it is not, the update is
+refused and `python3 -m merlin_desk update --to v0.14.0` as the service user brings the new updater first.
 
 ## License
 
