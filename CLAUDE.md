@@ -18,6 +18,10 @@ sends short digests. Read README.md for the whole picture before changing anythi
 - Self-update is agent-tool-selfupdate, installed next to the package and imported only in `merlin_desk/updater.py`.
   Do not copy it into this repository; `selfupdate.toml` names the version range. Its adapter tests are skipped
   without it (see README).
+- The generic part of the access report (format, classes, writing the file) is agent-tool-base, shared with the other
+  agent services and installed next to the package like the updater. Do not copy it into this repository;
+  `selfupdate.toml` names its exact version, and a test compares that with the version next to the package. The MCP
+  endpoint in `bridge.py` stays merlin-desk's own: its messages are German and it also serves the digests.
 - A change that should reach an installation needs a new version: raise `__version__` in `merlin_desk/version.py`
   (patch for fixes, minor for a new feature) in the same pull request. The owner publishes the release tag by hand.
 - Code, comments, commit messages and pull requests are in English. Everything the owner reads (tool names and
