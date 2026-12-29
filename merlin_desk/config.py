@@ -41,7 +41,17 @@ config.toml:
                                      # the reports the settings page shows: file name (without .json) = the unix
                                      # user that must own the file. A report of another owner is not shown.
 
-Credentials, one file each (mode 600): token-<client> (the bearer token of a chat client), dashboard-token (the
+    [mail.privat]                    # a mailbox Merlin may list, read, move in and put drafts into (never send,
+    host = "imap.example.org"        # never delete); any number of them, see agent_tool_base.mailtools.accounts
+    user = "me@example.org"
+    clients = ["merlin"]             # the chat clients that get this mailbox; nobody else has the mail tools
+    folders = ["INBOX", "Archiv"]    # optional: what Merlin sees and may move between (default INBOX)
+
+    [mailcheck]                      # needed with [mail]: who checks a mail's text before Merlin reads it
+    url = "http://127.0.0.1:8768/mcp"    # Gregory's endpoint on this machine (its tool gregory_check)
+
+Credentials, one file each (mode 600): mail-<name>.password (the password of a mailbox), mailcheck.token (this
+service's bearer token at Gregory), token-<client> (the bearer token of a chat client), dashboard-token (the
 secret path of the dashboard, made on its first start), google-client.json (the OAuth client, a "Desktop app") and
 google-token (the refresh token, written by `google-login`).
 """
@@ -341,6 +351,24 @@ def load_access(path: Path) -> AccessConfig | None:
         if not NAME_RE.fullmatch(name) or not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
             raise ConfigError("[access] services must be a table: report name = unix user")
     return AccessConfig(Path(directory), tuple(services.items()))
+
+
+def load_mail(path: Path, conf: Path):
+    """The mailboxes of [mail.<name>] and the check of [mailcheck] as (accounts, check), or None without [mail].
+    Both are read by agent-tool-base, which the other services with a mailbox use too."""
+    from agent_tool_base import mailcheck, mailtools
+
+    data = _load(path)
+    try:
+        accounts = mailtools.accounts(data.get("mail"), conf)
+        check = mailcheck.load(data.get("mailcheck"), conf)
+    except ValueError as e:
+        raise ConfigError(str(e)) from None
+    if not accounts:
+        return None
+    if check is None:
+        raise ConfigError("[mail] needs [mailcheck]: no mail is read without a check")
+    return accounts, check
 
 
 def load_token(path: Path) -> str:

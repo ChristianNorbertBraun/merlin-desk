@@ -4,6 +4,9 @@ The same port and tokens serve the digests as plain text: GET /digest/morning, /
 The bridge only checks requests and arguments and formats the answers; every task operation is a call of the store.
 Each request runs in its own thread of the HTTP server and all of them share one `Store`, which is safe for that.
 
+With `[mail]` in the config the four mail tools of agent-tool-base are served here too (list, read, move, draft:
+no sending, no deleting); what a mail has to pass before its text is handed out is decided there, not here.
+
 The log (stdout) gets one line per request with the client, the method and tool names, the status and the sizes.
 Never arguments, answers, tokens or headers: task texts, notes and the names of people waited on stay out of it.
 """
@@ -18,6 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from datetime import date, datetime, time as dt_time, timedelta
 from typing import Any, Callable, TextIO
+
+from agent_tool_base import mailtools
 
 from . import digest, updater
 from .calendar import Calendar, day_text, describe
@@ -190,7 +195,7 @@ ACCESS = {
     "bereich_regel_entfernen": ("bereiche", "internal-write"),
     "desk_update_check": ("desk", "own-read"),
     "desk_update_apply": ("desk", "internal-write"),
-}
+}  # the mail tools are not in this table: their names, texts and classes are agent_tool_base.mailtools
 
 
 class Bridge:
@@ -198,9 +203,10 @@ class Bridge:
 
     def __init__(self, store: Store, tokens: dict[str, str], update: UpdateConfig | None, state: Path,
                  out: TextIO | None = None, *, clock: Callable[[], datetime], calendar: Calendar | None = None,
-                 weather: Weather | None = None):
+                 weather: Weather | None = None, mail: mailtools.MailTools | None = None):
         self.store = store
         self.calendar = calendar
+        self.mail = mail
         self.digests = digest.Digests(store, clock, calendar, weather)
         self.tokens = dict(tokens)
         self.update = update
@@ -286,15 +292,23 @@ class Bridge:
             return {}
         if method == "tools/list":
             return {"tools": [{"name": name, "description": t["description"], "inputSchema": t["schema"]}
-                              for name, t in self.tools.items()]}
+                              for name, t in self.tools.items()] + list(self._mail(client).values())}
         if method == "tools/call":
             name, args = params.get("name"), params.get("arguments", {})
             tool = self.tools.get(name) if isinstance(name, str) else None
-            if tool is None:
+            mail = self._mail(client).get(name) if tool is None and isinstance(name, str) else None
+            if tool is None and mail is None:  # also a mail tool for a client that no mailbox names
                 raise RpcError(-32602, "Unbekanntes Werkzeug.")
             names[-1] = f"tools/call:{name}"
             if args is None:
                 args = {}
+            if mail is not None:  # the filter, the check and the texts are agent_tool_base.mailtools
+                try:
+                    check(mail["inputSchema"], args)
+                except ToolError as e:
+                    return {"content": [{"type": "text", "text": str(e)}], "isError": True}
+                result = self.mail.call(name, args, client)
+                return {"content": [{"type": "text", "text": cap(result["content"][0]["text"])}], "isError": result["isError"]}
             try:
                 check(tool["schema"], args)
                 text, is_error = tool["run"](args), False
@@ -312,8 +326,15 @@ class Bridge:
     # -- the tools ---------------------------------------------------------------------------------------------
 
     def access(self, client: str) -> list[dict]:
-        """For the access report: every tool with its group and access class. Every client may use every tool."""
-        return [{"name": name, "group": ACCESS[name][0], "class": ACCESS[name][1]} for name in self.tools]
+        """For the access report: every tool with its group and access class. Every client may use every tool of
+        this service; the mail tools only a client that a mailbox names."""
+        own = [{"name": name, "group": ACCESS[name][0], "class": ACCESS[name][1]} for name in self.tools]
+        return own + (self.mail.access(client) if self.mail is not None else [])
+
+    def _mail(self, client: str) -> dict[str, dict]:
+        """The mail tools of agent-tool-base as this client sees them: none unless a mailbox in the config names
+        the client, and then with its mailboxes only."""
+        return {t["name"]: t for t in self.mail.definitions(client)} if self.mail is not None else {}
 
     def _tools(self) -> dict[str, dict]:
         areas = list(self.store.areas.names)

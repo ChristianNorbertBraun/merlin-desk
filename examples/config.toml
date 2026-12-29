@@ -25,3 +25,14 @@ publisher = "your-github-login"      # only releases published by this login are
 # dir = "/srv/agent-access"          # this service writes merlin-desk.json here and reads the other reports
 # services = { bachman = "bachman", jared = "jared", "merlin-desk" = "merlin-desk" }
 #                                    # report name (file without .json) = the unix user that must own the file
+
+# Mailboxes Merlin may list, read, move in and put drafts into; it cannot send or delete (see README, Mail).
+# The password: examples/set-mail-password.sh privat. The token for the check: examples/set-mailcheck-token.sh
+#[mail.privat]
+#host = "imap.example.org"
+#user = "me@example.org"
+#clients = ["merlin"]                # only these chat clients get the mailbox
+#folders = ["INBOX", "Archiv"]
+#
+#[mailcheck]
+#url = "http://127.0.0.1:8768/mcp"   # Gregory on this machine: it checks a mail's text before Merlin reads it

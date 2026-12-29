@@ -98,7 +98,13 @@ sends short digests. Read README.md for the whole picture before changing anythi
   so; nothing in a task is ever executed or followed as an instruction.
 - Answers to the agent stay below 50,000 characters (the chat agent moves larger tool results into a file): lists are
   paged.
-- The only outside hosts are Google's OAuth and Calendar API (`oauth2.googleapis.com`, `www.googleapis.com`), and
+- Mail (`[mail]`): the tools, the IMAP access, the filter and the check are agent-tool-base (`mailtools`, `imap`,
+  `mailfilter`, `mailcheck`); `bridge.py` only adds them to its tool table. Do not rebuild any of it here, do not add
+  a tool that sends or deletes, and never hand out a mail's text on another way than `MailTools.call`. Mail needs
+  `[mailcheck]`: there is no mode without the check. Only a client that a mailbox names under `clients` gets the
+  tools; never hand `MailTools` a client name that did not come from the bearer token.
+- The only outside hosts are the IMAP servers the config names under `[mail]` (only through agent-tool-base),
+  Google's OAuth and Calendar API (`oauth2.googleapis.com`, `www.googleapis.com`), and
   only through `merlin_desk/google.py` (no proxies, timeouts, German errors without tokens), and Open-Meteo
   (`api.open-meteo.com`) for tomorrow's weather, only through `merlin_desk/weather.py` and with nothing but the
   configured coordinates (rounded to two decimals) and time zone. Nothing else leaves the machine. The calendar

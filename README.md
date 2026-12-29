@@ -66,6 +66,7 @@ Tools (German, the agent reports back the lines they return):
 | `aufgaben_finden` | the best open matches for a description ("die Brille ist abgeholt") |
 | `bereich_regel_anlegen`, `bereich_regeln`, `bereich_regel_entfernen` | the area rules |
 | `desk_update_check`, `desk_update_apply` | installed and newest version, start an update (needs `[update]`) |
+| `mail_liste`, `mail_lesen`, `mail_verschieben`, `mail_entwurf` | the owner's mailboxes (needs `[mail]`, see Mail) |
 
 The service runs as a systemd user unit of the service user: copy `examples/merlin-desk.service` to
 `~/.config/systemd/user/`, then `systemctl --user daemon-reload && systemctl --user enable --now merlin-desk`
@@ -242,6 +243,50 @@ sends invitations, and it can only change, move or cancel events in its own cale
   replaced by a note before it reaches the agent or the digest. A heuristic that makes prompt injection harder, not
   impossible. Descriptions, locations and guests are never read out.
 
+## Mail
+
+With `[mail.<name>]` sections Merlin can look into the owner's mailboxes: list a folder, read a mail, move one into
+another folder and put a draft into the drafts folder. It cannot send and cannot delete: a draft waits until the
+owner sends it from his own mail program, and a move never goes into a trash folder. Nothing is marked as read.
+
+The tools, the access over IMAP and everything that stands between a mail and Merlin are
+[agent-tool-base](https://github.com/ChristianNorbertBraun/agent-tool-base) (its README, section "Mail"), shared with
+the owner's other services that hold a mailbox. In short:
+
+- A mail's text reaches Merlin without HTML, without anything hidden from a human reader and with links replaced by
+  their host (`[Link 1: example.org]`).
+- A mail about a password, a sign-in code or a confirmation is never handed out, only its sender, subject and date.
+- Every other text is checked first by a model without tools, through Gregory (`gregory_check`, see its README): only
+  after the verdict `ok` does Merlin get it. `suspicious`, and any failure of the check, hold it back. Which model
+  reads the mail is Gregory's `[check]` backend, which must be marked `private = true` there.
+- A mailbox names the chat clients that may use it (`clients`). Every other client, the one of the digest script
+  for example, does not even see the mail tools.
+- This lowers the chance that a mail talks Merlin into something. It does not remove it.
+
+```toml
+[mail.privat]
+host = "imap.example.org"          # IMAP over TLS, port 993
+user = "me@example.org"
+clients = ["merlin"]               # the chat clients that get this mailbox (their token files are token-<client>)
+folders = ["INBOX", "Archiv"]      # what Merlin sees and may move between (default: INBOX)
+#drafts = "Entwürfe"               # default: the folder the server marks as drafts
+#link = "message"                  # add a message:// link that opens the mail in Apple Mail
+
+[mailcheck]
+url = "http://127.0.0.1:8768/mcp"  # Gregory on this machine
+```
+
+Two secrets, one file each in `~/.config/merlin-desk/` (mode 600), never in the config: `mail-<name>.password` (the
+password of the mailbox, for Gmail an app password) and `mailcheck.token` (this service's bearer token at Gregory:
+the same text as Gregory's `token-<client>` file for it). `examples/set-mail-password.sh <name>` and
+`examples/set-mailcheck-token.sh` store them with hidden input. `python3 -m merlin_desk config-check` says which
+mailboxes it found and what is still missing; a broken `[mail]` turns mail off and leaves the tasks running.
+
+In the access report the four tools are the group `mail` (`mail_liste` and `mail_lesen` are `foreign-read`,
+`mail_verschieben` and `mail_entwurf` are `internal-write`), listed only for the clients that have them, and each
+mailbox password and the token for the check
+appear as credentials, by name and age.
+
 ## Tests
 
 ```sh
@@ -250,7 +295,7 @@ python3 -m unittest discover -s tests
 
 Standard library only, no network (not even loopback). Two shared packages must sit next to `merlin_desk/` (both
 in `.gitignore`, an installation puts them there): [agent-tool-base](https://github.com/ChristianNorbertBraun/agent-tool-base),
-whose access report the code uses since 0.15.0, and agent-tool-selfupdate, which the update adapter's tests need.
+whose access report the code uses since 0.15.0 and whose mail tools since 0.16.0, and agent-tool-selfupdate, which the update adapter's tests need.
 This fetches the versions `selfupdate.toml` names (it needs agent-tool-selfupdate 1.1.0 or newer on the `PYTHONPATH`):
 
 ```sh

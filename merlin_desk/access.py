@@ -13,10 +13,16 @@ from agent_tool_base.access import CLASSES, SCHEMA, Credential, report, write
 __all__ = ["CLASSES", "SCHEMA", "Credential", "credentials", "report", "write"]
 
 
-def credentials(paths) -> list[Credential]:
-    """What this service holds: the Google sign-in for the calendar and the secret path of the dashboard."""
+def credentials(paths, mail=None) -> list[Credential]:
+    """What this service holds: the Google sign-in for the calendar, the secret path of the dashboard and, with
+    mailboxes (`mail`: the accounts of config.load_mail), their passwords and the token for the check."""
+    from agent_tool_base import mailcheck, mailtools
+
     from .google import CLIENT_FILE, SCOPES, TOKEN_FILE
 
-    return [Credential("google", "oauth", (paths.conf / TOKEN_FILE, paths.conf / CLIENT_FILE),
-                       tuple(s.rsplit("/", 1)[-1] for s in SCOPES)),
-            Credential("dashboard", "path-token", (paths.dashboard_token_file,))]
+    out = [Credential("google", "oauth", (paths.conf / TOKEN_FILE, paths.conf / CLIENT_FILE),
+                      tuple(s.rsplit("/", 1)[-1] for s in SCOPES)),
+           Credential("dashboard", "path-token", (paths.dashboard_token_file,))]
+    if mail:
+        out += mailtools.credentials(mail) + [mailcheck.credential(paths.conf)]
+    return out

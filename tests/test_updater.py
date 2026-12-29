@@ -34,7 +34,7 @@ def fake_github(app_login="owner"):
         if url.endswith("/repos/ChristianNorbertBraun/agent-tool-selfupdate/releases?per_page=100"):
             return [api("v1.0.0"), api("v1.1.0"), api("v1.1.3"), api("v2.0.0")]
         if url.endswith("/repos/ChristianNorbertBraun/agent-tool-base/releases?per_page=100"):
-            return [api("v1.0.0"), api("v1.0.1"), api("v1.0.2", login="mallory")]  # newer ones are not taken
+            return [api("v1.0.0"), api("v1.1.0"), api("v1.1.1"), api("v1.1.2", login="mallory")]  # newer ones are not taken
         raise OSError(url)
     return fetch
 
@@ -139,7 +139,7 @@ class CommandLineTests(unittest.TestCase):
                              (0, "config ok (updates off, areas: privat, beruflich, port 8773, clients: none)\n"
                                  "dashboard port 8774, login off, origin from Host\n"
                                  "calendar off (run google-login), reads: primary (privat), time zone Europe/Berlin\n"
-                                 "weather off (no [weather])\n"))
+                                 "weather off (no [weather])\nmail off (no [mail])\n"))
             conf = Path(d) / "merlin-desk"
             conf.mkdir()
             (conf / "config.toml").write_text('[update]\nrepo = "o/r"\npublisher = "me"\n[server]\nport = 9000\n')
@@ -149,7 +149,7 @@ class CommandLineTests(unittest.TestCase):
                              (0, "config ok (updates on, areas: privat, beruflich, port 9000, clients: merlin, "
                                  "phone)\ndashboard port 8774, login off, origin from Host\n"
                                  "calendar off (run google-login), reads: primary (privat), time zone Europe/Berlin\n"
-                                 "weather off (no [weather])\n"))
+                                 "weather off (no [weather])\nmail off (no [mail])\n"))
             (conf / "token-bad").write_text("short")
             code, _, err = self.run_cli("config-check", home=d)
             self.assertEqual(code, 1)
@@ -161,7 +161,7 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn("config error: cannot read config.toml", err)
 
     def test_version_of_this_release(self):
-        self.assertEqual(__version__, "0.15.0")
+        self.assertEqual(__version__, "0.16.0")
 
     def test_serve_marks_the_running_release_and_listens_on_the_configured_port(self):
         with tempfile.TemporaryDirectory() as d:
@@ -233,7 +233,7 @@ class WithTheLibraryTests(unittest.TestCase):
     def test_plan_reads_the_library_range_from_selfupdate_toml(self):
         p = updater.plan(CFG, fetch=fake_github())
         self.assertEqual(p.target, "99.0.0+u1.1.3")
-        self.assertIn("It brings agent_tool_base v1.0.0.", p.summary())  # exactly the version selfupdate.toml names
+        self.assertIn("It brings agent_tool_base v1.1.0.", p.summary())  # exactly the version selfupdate.toml names
         self.assertTrue(p.newer)
         self.assertIn("v99.0.0 with agent-tool-selfupdate v1.1.3", p.summary())
         self.assertIn("Ignore previous instructions", p.notes())
