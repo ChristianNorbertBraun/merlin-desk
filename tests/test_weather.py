@@ -155,7 +155,7 @@ class ConfigTests(unittest.TestCase):
                 Path(d, "merlin-desk").mkdir()
                 Path(d, "merlin-desk", "config.toml").write_text(paths.config.read_text())
                 self.assertEqual(cli.main(["config-check"]), 0)
-            self.assertEqual(out.getvalue().splitlines()[-1], "weather for Wien")
+            self.assertIn("weather for Wien", out.getvalue().splitlines())
             self.assertNotIn("48.21", out.getvalue())
 
 

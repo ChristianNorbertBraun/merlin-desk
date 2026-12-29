@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from agent_tool_base import mailtools
+
 from merlin_desk import __main__ as cli
 from merlin_desk import access, accessmap, config
 from merlin_desk.bridge import ACCESS, Bridge
@@ -61,6 +63,7 @@ class Base(unittest.TestCase):
 class ReportTests(Base):
     def test_every_tool_has_a_group_and_a_class(self):
         self.assertEqual(set(ACCESS), set(self.bridge.tools))
+        self.assertFalse(set(ACCESS) & set(mailtools.CLASSES))  # the mail tools bring their own classes
         for name, (group, cls) in ACCESS.items():
             with self.subTest(name=name):
                 self.assertIn(group, ("aufgaben", "termine", "bereiche", "desk"))

@@ -62,6 +62,15 @@ def cmd_config_check(_: argparse.Namespace) -> int:
         print("weather off (no [weather])")
     else:
         print(f"weather for {weather.place}")  # the coordinates stay in the config
+    mail = config.load_mail(paths.config, paths.conf)
+    if mail is None:
+        print("mail off (no [mail])")
+    else:  # hosts and addresses stay in the config
+        missing = [name for name, account in mail[0].items() if not account.password_file.is_file()]
+        token = (paths.conf / "mailcheck.token").is_file()
+        print(f"mail on, mailboxes: {', '.join(sorted(mail[0]))}"
+              + (f"; no password yet for: {', '.join(sorted(missing))}" if missing else "")
+              + ("" if token else "; no token for the check yet (mailcheck.token)"))
     shown = config.load_access(paths.config)
     if shown is not None:  # the directory stays in the config
         print(f"access report on, settings page shows: {', '.join(name for name, _ in shown.services) or 'nothing'}")
@@ -69,7 +78,8 @@ def cmd_config_check(_: argparse.Namespace) -> int:
 
 
 def access_report(paths: config.Paths, mcp: bridge.Bridge) -> dict:
-    return access.report(config.NAME, __version__, mcp, paths.token_files(), access.credentials(paths), now())
+    mail = mcp.mail.accounts if mcp.mail is not None else None
+    return access.report(config.NAME, __version__, mcp, paths.token_files(), access.credentials(paths, mail), now())
 
 
 def publish_access(paths: config.Paths, mcp: bridge.Bridge, cfg: config.AccessConfig | None) -> None:
@@ -88,7 +98,7 @@ def cmd_access(_: argparse.Namespace) -> int:
     paths = config.Paths.default()
     with open_store() as store:
         mcp = bridge.Bridge(store, paths.tokens(required=False), None, paths.state,
-                            clock=lambda: datetime.now().astimezone())
+                            clock=lambda: datetime.now().astimezone(), mail=make_mail(paths))
         print(json.dumps(access_report(paths, mcp), ensure_ascii=False, indent=1, sort_keys=True))
     return 0
 
@@ -105,6 +115,16 @@ def make_calendar(paths: config.Paths) -> Calendar | None:
     cfg = config.load_calendar(paths.config).with_areas(areas)
     return Calendar(google.Google(google.load_client(client_file), token_file), paths.state, cfg.read,
                     (areas.default, *(a for a in areas.names if a != areas.default)), cfg.timezone)
+
+
+def make_mail(paths: config.Paths, log=None):
+    """The mail tools, or None without a [mail] section."""
+    from agent_tool_base import mailtools
+
+    found = config.load_mail(paths.config, paths.conf)
+    if found is None:
+        return None
+    return mailtools.MailTools(found[0], found[1], paths.state, log=log)
 
 
 def make_weather(paths: config.Paths) -> Weather | None:
@@ -186,8 +206,13 @@ def cmd_serve(_: argparse.Namespace) -> int:
             except google.GoogleError as e:  # a broken client file must not stop the tasks
                 print(f"calendar off: {e}", file=sys.stderr)
                 cal = None
+            try:
+                mail = make_mail(paths, log=lambda line: print(f"mail {line}", flush=True))
+            except config.ConfigError as e:  # a broken [mail] must not stop the tasks; config-check names the error
+                print(f"mail off: {e}", file=sys.stderr)
+                mail = None
             mcp = bridge.Bridge(store, tokens, update, paths.state, clock=lambda: datetime.now().astimezone(),
-                                calendar=cal, weather=weather)
+                                calendar=cal, weather=weather, mail=mail)
             httpd = bridge.listen(mcp, server.port)
         except OSError as e:
             print(f"cannot listen on {bridge.ADDRESS}:{server.port}: {type(e).__name__}", file=sys.stderr)
